@@ -1,9 +1,10 @@
 """Load and concurrency simulator for Tomato Live.
 
 Spawns 100 riders and 200-300 orders over 2 minutes against a live Tomato Live
-server (including riders that ignore offers or accept late, plus optional
-concurrent SSE streams) and asserts ZERO double assignments, ZERO riders over
-capacity, and ZERO HTTP 500s.
+server (with configurable ignore/late rider ratios and optional concurrent SSE
+streams), waits through a drain window until every order is assigned, reports
+p50/p95 READY-to-assigned times, and asserts ZERO double assignments, ZERO
+riders over capacity, ZERO HTTP 500s, and 100% order assignment.
 """
 
 import argparse
@@ -48,9 +49,13 @@ async def rider_loop(
     rider: dict,
     mode: str,
     offer_timeout_seconds: float,
-    stop_at: float,
+    total_orders: int,
     producer_done: asyncio.Event,
+    drain_deadline_box: list[float | None],
+    assigned_order_ids: set[str],
     accepted_by_order: dict[str, list[str]],
+    ready_at_ts: dict[str, float],
+    assigned_at_ts: dict[str, float],
     accept_lock: asyncio.Lock,
     latencies_ms: list[float],
     stats: Counter,
@@ -60,32 +65,38 @@ async def rider_loop(
     headers = {"Authorization": f"Bearer {rider['token']}"}
     active_orders: list[dict] = []
     held_late_offers: list[tuple[dict, float]] = []
-    drain_until: float | None = None
+    last_ping_ts = 0.0
 
     while True:
         now = time.monotonic()
-        if producer_done.is_set() and drain_until is None:
-            drain_until = max(stop_at, now + 15.0)
-        can_poll = (not producer_done.is_set()) or (drain_until is not None and now < drain_until)
-        hard_stop = drain_until is not None and now >= drain_until + 15.0
-        if hard_stop or (not can_poll and not active_orders and not held_late_offers):
+        all_assigned = producer_done.is_set() and len(assigned_order_ids) >= total_orders
+        drain_expired = (
+            drain_deadline_box[0] is not None and now >= drain_deadline_box[0]
+        )
+
+        # Keep running until all orders are assigned + delivered (or drain deadline expires)
+        if all_assigned and not active_orders and not held_late_offers:
+            break
+        if drain_expired and not active_orders:
             break
 
         try:
-            # 1. Heartbeat / location ping
-            lat += random.uniform(-0.0004, 0.0004)
-            lng += random.uniform(-0.0004, 0.0004)
-            ping = await timed_request(
-                client,
-                "POST",
-                f"/api/riders/{rider['id']}/location",
-                latencies_ms,
-                stats,
-                headers=headers,
-                json={"lat": round(lat, 6), "lng": round(lng, 6)},
-            )
-            if ping.status_code == 200:
-                stats["location_pings"] += 1
+            # 1. Heartbeat / location ping every ~2.5s (well inside 60s offline TTL)
+            if now - last_ping_ts >= 2.5:
+                lat += random.uniform(-0.0004, 0.0004)
+                lng += random.uniform(-0.0004, 0.0004)
+                ping = await timed_request(
+                    client,
+                    "POST",
+                    f"/api/riders/{rider['id']}/location",
+                    latencies_ms,
+                    stats,
+                    headers=headers,
+                    json={"lat": round(lat, 6), "lng": round(lng, 6)},
+                )
+                if ping.status_code == 200:
+                    stats["location_pings"] += 1
+                    last_ping_ts = now
 
             # 2. Attempt any late-held offers after expiration window
             still_waiting: list[tuple[dict, float]] = []
@@ -102,70 +113,75 @@ async def rider_loop(
                     if late_resp.status_code == 409:
                         stats["late_accept_rejected_409"] += 1
                     elif late_resp.status_code == 200:
-                        # Offer had not expired yet on server; track normally
                         stats["offers_accepted"] += 1
                         if late_resp.json().get("active_orders", 0) > rider["capacity"]:
                             stats["over_capacity_violations"] += 1
                         oid = held_offer["order_id"]
                         async with accept_lock:
                             accepted_by_order.setdefault(oid, []).append(rider["id"])
+                            assigned_order_ids.add(oid)
+                            assigned_at_ts.setdefault(oid, time.monotonic())
                         active_orders.append({"id": oid, "step": "ASSIGNED", "ticks": 0})
-                elif can_poll:
+                elif not all_assigned and not drain_expired:
                     still_waiting.append((held_offer, fire_at))
             held_late_offers = still_waiting
 
-            # 3. Poll and handle offers according to rider mode
-            if can_poll and mode != "ignore":
-                poll = await timed_request(
-                    client,
-                    "GET",
-                    f"/api/riders/{rider['id']}/offers",
-                    latencies_ms,
-                    stats,
-                    headers=headers,
-                )
-                if poll.status_code == 200:
-                    for offer in poll.json().get("offers", []):
-                        if mode == "late" and len(held_late_offers) < 2:
-                            already = any(
-                                o["offer_id"] == offer["offer_id"] for o, _ in held_late_offers
-                            )
-                            if not already:
-                                held_late_offers.append(
-                                    (offer, now + offer_timeout_seconds + 2.0)
+            # 3. Poll and handle offers while unassigned orders remain
+            if not all_assigned and not drain_expired:
+                if mode != "ignore":
+                    poll = await timed_request(
+                        client,
+                        "GET",
+                        f"/api/riders/{rider['id']}/offers",
+                        latencies_ms,
+                        stats,
+                        headers=headers,
+                    )
+                    if poll.status_code == 200:
+                        for offer in poll.json().get("offers", []):
+                            if mode == "late" and len(held_late_offers) < 2:
+                                already = any(
+                                    o["offer_id"] == offer["offer_id"]
+                                    for o, _ in held_late_offers
                                 )
-                                stats["offers_held_late"] += 1
-                            continue
+                                if not already:
+                                    held_late_offers.append(
+                                        (offer, now + offer_timeout_seconds + 2.0)
+                                    )
+                                    stats["offers_held_late"] += 1
+                                continue
 
-                        acc = await timed_request(
-                            client,
-                            "POST",
-                            f"/api/riders/{rider['id']}/offers/{offer['offer_id']}/accept",
-                            latencies_ms,
-                            stats,
-                            headers=headers,
-                        )
-                        if acc.status_code == 200:
-                            stats["offers_accepted"] += 1
-                            if acc.json().get("active_orders", 0) > rider["capacity"]:
-                                stats["over_capacity_violations"] += 1
-                            oid = offer["order_id"]
-                            async with accept_lock:
-                                accepted_by_order.setdefault(oid, []).append(rider["id"])
-                            active_orders.append({"id": oid, "step": "ASSIGNED", "ticks": 0})
-                        elif acc.status_code == 409:
-                            stats["accept_conflicts_409"] += 1
-            elif can_poll and mode == "ignore":
-                poll = await timed_request(
-                    client,
-                    "GET",
-                    f"/api/riders/{rider['id']}/offers",
-                    latencies_ms,
-                    stats,
-                    headers=headers,
-                )
-                if poll.status_code == 200 and poll.json().get("offers"):
-                    stats["offers_ignored"] += len(poll.json()["offers"])
+                            acc = await timed_request(
+                                client,
+                                "POST",
+                                f"/api/riders/{rider['id']}/offers/{offer['offer_id']}/accept",
+                                latencies_ms,
+                                stats,
+                                headers=headers,
+                            )
+                            if acc.status_code == 200:
+                                stats["offers_accepted"] += 1
+                                if acc.json().get("active_orders", 0) > rider["capacity"]:
+                                    stats["over_capacity_violations"] += 1
+                                oid = offer["order_id"]
+                                async with accept_lock:
+                                    accepted_by_order.setdefault(oid, []).append(rider["id"])
+                                    assigned_order_ids.add(oid)
+                                    assigned_at_ts.setdefault(oid, time.monotonic())
+                                active_orders.append({"id": oid, "step": "ASSIGNED", "ticks": 0})
+                            elif acc.status_code == 409:
+                                stats["accept_conflicts_409"] += 1
+                else:
+                    poll = await timed_request(
+                        client,
+                        "GET",
+                        f"/api/riders/{rider['id']}/offers",
+                        latencies_ms,
+                        stats,
+                        headers=headers,
+                    )
+                    if poll.status_code == 200 and poll.json().get("offers"):
+                        stats["offers_ignored"] += len(poll.json()["offers"])
 
             # 4. Advance assigned orders through PICKED_UP -> DELIVERED
             remaining = []
@@ -212,7 +228,7 @@ async def rider_loop(
         except Exception:
             stats["rider_errors"] += 1
 
-        await asyncio.sleep(random.uniform(0.4, 0.9))
+        await asyncio.sleep(random.uniform(0.35, 0.7))
 
 
 async def order_producer(
@@ -222,13 +238,14 @@ async def order_producer(
     duration_seconds: float,
     webhook_secret: str,
     created_orders: dict[str, str],
+    ready_at_ts: dict[str, float],
     latencies_ms: list[float],
     stats: Counter,
 ) -> None:
     customers = actors["customers"]
     restaurants = actors["restaurants"]
-    interval = max(0.02, (duration_seconds * 0.75) / max(total_orders, 1))
-    sem = asyncio.Semaphore(15)
+    interval = max(0.02, (duration_seconds * 0.55) / max(total_orders, 1))
+    sem = asyncio.Semaphore(20)
 
     async def place_and_ready(idx: int) -> None:
         async with sem:
@@ -327,6 +344,7 @@ async def order_producer(
                     json={"status": "READY"},
                 )
                 if ready.status_code == 200:
+                    ready_at_ts[oid] = time.monotonic()
                     stats["orders_ready"] += 1
                 else:
                     stats["ready_failures"] += 1
@@ -374,7 +392,7 @@ def _percentile(sorted_vals: list[float], pct: float) -> float:
     if not sorted_vals:
         return 0.0
     idx = min(len(sorted_vals) - 1, int(round((pct / 100.0) * (len(sorted_vals) - 1))))
-    return round(sorted_vals[idx], 1)
+    return round(sorted_vals[idx], 2)
 
 
 async def run_simulation(
@@ -385,10 +403,13 @@ async def run_simulation(
     webhook_secret: str,
     offer_timeout_seconds: float,
     sse_streams: int,
+    ignore_pct: float,
+    late_pct: float,
+    drain_seconds: float,
 ) -> None:
     limits = httpx.Limits(
-        max_connections=200,
-        max_keepalive_connections=30,
+        max_connections=250,
+        max_keepalive_connections=40,
         keepalive_expiry=2.0,
     )
     async with httpx.AsyncClient(
@@ -397,7 +418,13 @@ async def run_simulation(
         health = await client.get("/health")
         assert health.status_code == 200, f"Server health check failed: {health.text}"
 
-        print(f"Seeding {num_riders} riders, 5 restaurants, 40 customers...")
+        ignore_count = int(round(num_riders * ignore_pct))
+        late_count = int(round(num_riders * late_pct))
+        normal_count = max(0, num_riders - ignore_count - late_count)
+        print(
+            f"Seeding {num_riders} riders ({normal_count} normal, {ignore_count} ignore, "
+            f"{late_count} late), 5 restaurants, 40 customers..."
+        )
         seed_resp = await client.post(
             "/api/eval/actors",
             json={
@@ -414,39 +441,44 @@ async def run_simulation(
         stats: Counter = Counter()
         latencies_ms: list[float] = []
         created_orders: dict[str, str] = {}
+        assigned_order_ids: set[str] = set()
         accepted_by_order: dict[str, list[str]] = {}
+        ready_at_ts: dict[str, float] = {}
+        assigned_at_ts: dict[str, float] = {}
         accept_lock = asyncio.Lock()
 
         start_ts = time.monotonic()
-        stop_at = start_ts + duration_seconds
         producer_done = asyncio.Event()
+        drain_deadline_box: list[float | None] = [None]
         sse_stop = asyncio.Event()
 
-        # Assign ~10% riders to ignore offers and ~10% to accept late
-        rider_tasks = []
-        for idx, r in enumerate(actors["riders"]):
-            if idx % 10 == 0:
-                mode = "ignore"
-            elif idx % 10 == 1:
-                mode = "late"
-            else:
-                mode = "normal"
-            rider_tasks.append(
-                asyncio.create_task(
-                    rider_loop(
-                        client,
-                        r,
-                        mode,
-                        offer_timeout_seconds,
-                        stop_at,
-                        producer_done,
-                        accepted_by_order,
-                        accept_lock,
-                        latencies_ms,
-                        stats,
-                    )
+        modes: list[str] = (
+            ["ignore"] * ignore_count + ["late"] * late_count + ["normal"] * normal_count
+        )
+        while len(modes) < num_riders:
+            modes.append("normal")
+
+        rider_tasks = [
+            asyncio.create_task(
+                rider_loop(
+                    client,
+                    r,
+                    modes[idx],
+                    offer_timeout_seconds,
+                    num_orders,
+                    producer_done,
+                    drain_deadline_box,
+                    assigned_order_ids,
+                    accepted_by_order,
+                    ready_at_ts,
+                    assigned_at_ts,
+                    accept_lock,
+                    latencies_ms,
+                    stats,
                 )
             )
+            for idx, r in enumerate(actors["riders"])
+        ]
 
         sse_tasks = [
             asyncio.create_task(sse_watcher_task(base_url, created_orders, sse_stop, stats))
@@ -460,20 +492,26 @@ async def run_simulation(
             duration_seconds,
             webhook_secret,
             created_orders,
+            ready_at_ts,
             latencies_ms,
             stats,
         )
         producer_done.set()
+        drain_deadline_box[0] = max(
+            start_ts + duration_seconds,
+            time.monotonic() + max(drain_seconds, 2.5 * offer_timeout_seconds),
+        )
 
         await asyncio.gather(*rider_tasks)
         sse_stop.set()
         if sse_tasks:
             await asyncio.wait_for(asyncio.gather(*sse_tasks, return_exceptions=True), timeout=10.0)
 
-        # Audit every created order via API to verify zero double assignments
+        # Audit every created order via API to verify 100% assignment & 0 double assignments
         double_assignments = [oid for oid, riders in accepted_by_order.items() if len(riders) > 1]
 
         assigned_count = 0
+        delivered_audit = 0
         for oid, cust_token in created_orders.items():
             res = await timed_request(
                 client,
@@ -483,14 +521,24 @@ async def run_simulation(
                 stats,
                 headers={"Authorization": f"Bearer {cust_token}"},
             )
-            if res.status_code == 200 and res.json().get("assigned_rider_id"):
-                assigned_count += 1
+            if res.status_code == 200:
+                data = res.json()
+                if data.get("assigned_rider_id"):
+                    assigned_count += 1
+                if data.get("status") == "DELIVERED":
+                    delivered_audit += 1
 
+        ready_to_assigned_s = sorted(
+            max(0.0, assigned_at_ts[oid] - ready_at_ts[oid])
+            for oid in assigned_at_ts
+            if oid in ready_at_ts
+        )
         latencies_ms.sort()
         elapsed = round(time.monotonic() - start_ts, 2)
+
         print("\n=== Tomato Live Simulation Summary ===")
         print(f"Elapsed seconds           : {elapsed}s")
-        print(f"Riders spawned            : {num_riders} (10% ignore, 10% late, 80% normal)")
+        print(f"Riders spawned            : {num_riders} (normal={normal_count}, ignore={ignore_count}, late={late_count})")
         print(f"Orders created            : {stats['orders_created']}/{num_orders}")
         print(f"Orders marked READY       : {stats['orders_ready']}")
         print(f"Offers accepted           : {stats['offers_accepted']}")
@@ -499,17 +547,17 @@ async def run_simulation(
         print(f"Late accepts rejected 409 : {stats['late_accept_rejected_409']}")
         print(f"409 race conflicts        : {stats['accept_conflicts_409']}")
         print(f"Orders picked up          : {stats['picked_up']}")
-        print(f"Orders delivered          : {stats['delivered']}")
-        print(f"Assigned (API audit)      : {assigned_count}")
+        print(f"Orders delivered (loop)   : {stats['delivered']} (API audit: {delivered_audit})")
+        print(f"Assigned (API audit)      : {assigned_count}/{num_orders}")
         print(f"Double assignments        : {len(double_assignments)}")
         print(f"Over-capacity violations  : {stats['over_capacity_violations']}")
         print(f"HTTP 500s                 : {stats['http_500s']}")
         print(
-            f"Transport/Create failures : transport={stats['transport_errors']}, "
-            f"create={stats['order_create_failures']}, webhook={stats['webhook_failures']}"
+            f"READY->assigned (s)       : p50={_percentile(ready_to_assigned_s, 50)}, "
+            f"p95={_percentile(ready_to_assigned_s, 95)}, max={_percentile(ready_to_assigned_s, 100)}"
         )
         print(
-            f"Latency (ms)              : p50={_percentile(latencies_ms, 50)}, "
+            f"HTTP Latency (ms)         : p50={_percentile(latencies_ms, 50)}, "
             f"p95={_percentile(latencies_ms, 95)}, max={_percentile(latencies_ms, 100)}"
         )
         if sse_streams > 0:
@@ -518,11 +566,12 @@ async def run_simulation(
                 f"(frames={stats['sse_frames_received']})"
             )
 
-        assert stats["orders_created"] == num_orders
+        assert stats["orders_created"] == num_orders, f"Only created {stats['orders_created']}/{num_orders}"
+        assert assigned_count == num_orders, f"Only {assigned_count}/{num_orders} orders assigned!"
         assert len(double_assignments) == 0, f"Double assignments detected: {double_assignments}"
         assert stats["over_capacity_violations"] == 0, "Rider capacity exceeded!"
         assert stats["http_500s"] == 0, f"HTTP 500 responses observed: {stats['http_500s']}"
-        print("ASSERTION PASSED: 0 double assignments, 0 riders over capacity, 0 HTTP 500s.")
+        print("ASSERTION PASSED: 100% orders assigned, 0 double assignments, 0 riders over capacity, 0 HTTP 500s.")
 
 
 def main() -> None:
@@ -530,7 +579,10 @@ def main() -> None:
     parser.add_argument("--base-url", default="http://127.0.0.1:8000", help="Running Tomato Live API URL")
     parser.add_argument("--riders", type=int, default=100, help="Number of riders to spawn")
     parser.add_argument("--orders", type=int, default=300, help="Number of orders to dispatch (200-300)")
-    parser.add_argument("--duration", type=float, default=120.0, help="Simulation window in seconds (default 120s)")
+    parser.add_argument("--duration", type=float, default=120.0, help="Target simulation window in seconds")
+    parser.add_argument("--drain-seconds", type=float, default=90.0, help="Minimum post-producer drain window in seconds")
+    parser.add_argument("--ignore-pct", type=float, default=0.10, help="Fraction of riders that ignore offers (0.0-1.0)")
+    parser.add_argument("--late-pct", type=float, default=0.10, help="Fraction of riders that accept offers late (0.0-1.0)")
     parser.add_argument(
         "--offer-timeout",
         type=float,
@@ -558,6 +610,9 @@ def main() -> None:
             webhook_secret=args.webhook_secret,
             offer_timeout_seconds=args.offer_timeout,
             sse_streams=args.sse_streams,
+            ignore_pct=args.ignore_pct,
+            late_pct=args.late_pct,
+            drain_seconds=args.drain_seconds,
         )
     )
 

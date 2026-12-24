@@ -16,30 +16,45 @@ logger = logging.getLogger(__name__)
 
 
 class DispatchManager:
-    """Runs the async Redis dispatch worker and expired-offer reaper inside FastAPI lifespan."""
+    """Runs concurrent Redis dispatch workers and the expired-offer reaper inside FastAPI lifespan."""
 
     def __init__(self) -> None:
         self._stop_event = asyncio.Event()
-        self._worker_task: asyncio.Task | None = None
+        self._worker_tasks: list[asyncio.Task] = []
         self._reaper_task: asyncio.Task | None = None
+        self._retry_task: asyncio.Task | None = None
 
     async def start(self) -> None:
-        """Start background worker and reaper asyncio tasks."""
+        """Start background worker pool, retry flusher, and reaper asyncio tasks."""
+        settings = get_settings()
         self._stop_event.clear()
-        self._worker_task = asyncio.create_task(self._worker_loop(), name="dispatch-worker")
+        worker_count = max(1, settings.DISPATCH_WORKERS)
+        self._worker_tasks = [
+            asyncio.create_task(self._worker_loop(), name=f"dispatch-worker-{i}")
+            for i in range(worker_count)
+        ]
         self._reaper_task = asyncio.create_task(self._reaper_loop(), name="offer-reaper")
-        logger.info("DispatchManager started worker and reaper tasks")
+        self._retry_task = asyncio.create_task(self._retry_loop(), name="dispatch-retry-flusher")
+        logger.info("DispatchManager started %d workers, retry flusher, and reaper", worker_count)
 
     async def stop(self) -> None:
         """Gracefully stop background tasks on application shutdown."""
         self._stop_event.set()
-        for task in (self._worker_task, self._reaper_task):
-            if task is not None and not task.done():
+        tasks = [*self._worker_tasks]
+        if self._reaper_task is not None:
+            tasks.append(self._reaper_task)
+        if self._retry_task is not None:
+            tasks.append(self._retry_task)
+        for task in tasks:
+            if not task.done():
                 task.cancel()
+        for task in tasks:
+            if not task.done():
                 try:
                     await task
                 except asyncio.CancelledError:
                     pass
+        self._worker_tasks.clear()
         logger.info("DispatchManager stopped cleanly")
 
     async def _worker_loop(self) -> None:
@@ -58,6 +73,20 @@ class DispatchManager:
                 logger.exception("Error in dispatch worker loop: %s", exc)
                 await asyncio.sleep(0.5)
 
+    async def _retry_loop(self) -> None:
+        """Flush delayed retry orders back into dispatch:queue every 0.5s."""
+        while not self._stop_event.is_set():
+            try:
+                await self._flush_due_retries()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("Error in dispatch retry loop: %s", exc)
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=0.5)
+            except asyncio.TimeoutError:
+                continue
+
     async def _reaper_loop(self) -> None:
         """Expire timed-out PENDING offers and re-enqueue unassigned READY orders."""
         settings = get_settings()
@@ -65,7 +94,6 @@ class DispatchManager:
         while not self._stop_event.is_set():
             try:
                 await self.reap_expired_offers()
-                await self._flush_due_retries()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -79,7 +107,7 @@ class DispatchManager:
         """Move delayed retry orders whose backoff expired back into dispatch:queue."""
         redis = get_redis()
         now_ts = time.time()
-        due_ids = await redis.zrangebyscore(DISPATCH_RETRY_ZSET, min=0, max=now_ts, start=0, num=100)
+        due_ids = await redis.zrangebyscore(DISPATCH_RETRY_ZSET, min=0, max=now_ts, start=0, num=200)
         if not due_ids:
             return
         pipe = redis.pipeline()
@@ -89,7 +117,7 @@ class DispatchManager:
         await pipe.execute()
 
     async def dispatch_order(self, raw_order_id: str) -> bool:
-        """Select nearest alive, eligible rider for order_id and create a PENDING offer."""
+        """Select nearest alive, eligible rider with strict active+pending < capacity."""
         try:
             order_id = uuid.UUID(raw_order_id)
         except ValueError:
@@ -103,7 +131,7 @@ class DispatchManager:
 
         async with factory() as db:
             order_res = await db.execute(
-                select(Order).where(Order.id == order_id).with_for_update()
+                select(Order).where(Order.id == order_id).with_for_update(skip_locked=True)
             )
             order = order_res.scalar_one_or_none()
             if order is None:
@@ -140,7 +168,7 @@ class DispatchManager:
             )
 
             if not geo_results:
-                await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 2.0})
+                await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 0.5})
                 return False
 
             candidate_ids_ordered: list[uuid.UUID] = []
@@ -152,7 +180,7 @@ class DispatchManager:
                     continue
 
             if not candidate_ids_ordered:
-                await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 2.0})
+                await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 0.5})
                 return False
 
             # Check Redis heartbeat key rider:alive:{id} in one pipeline
@@ -163,11 +191,10 @@ class DispatchManager:
 
             alive_ids = [cid for cid, alive in zip(candidate_ids_ordered, alive_flags) if alive]
             if not alive_ids:
-                await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 2.0})
+                await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 0.5})
                 return False
 
             # Exclude riders with active PENDING/REJECTED offers or EXPIRED offers still inside cooldown.
-            # Riders whose expired cooldown elapsed become eligible again so orders never get stuck forever.
             cooldown_cutoff = now - timedelta(seconds=settings.OFFER_COOLDOWN_SECONDS)
             prior_offers_res = await db.execute(
                 select(
@@ -192,28 +219,28 @@ class DispatchManager:
                     else:
                         cooled_down_riders.add(r_id)
 
-            # Fetch eligible riders from PostgreSQL
+            eligible_ids = [cid for cid in alive_ids if cid not in excluded_riders]
+            if not eligible_ids:
+                await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 0.5})
+                return False
+
+            # Pre-filter candidates by online status and active + pending < capacity
             riders_res = await db.execute(
                 select(Rider).where(
-                    Rider.id.in_(alive_ids),
+                    Rider.id.in_(eligible_ids),
                     Rider.is_online.is_(True),
                     Rider.active_orders < Rider.capacity,
                 )
             )
-            eligible_by_id = {
-                r.id: r for r in riders_res.scalars().all() if r.id not in excluded_riders
-            }
-
-            if not eligible_by_id:
-                await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 2.0})
+            rider_map = {r.id: r for r in riders_res.scalars().all()}
+            if not rider_map:
+                await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 0.5})
                 return False
 
-            # Count active PENDING offers per eligible rider so load spreads cleanly
-            # while still honoring nearest distance and allowing fallback up to capacity.
             pending_counts_res = await db.execute(
                 select(DispatchOffer.rider_id, func.count(DispatchOffer.id))
                 .where(
-                    DispatchOffer.rider_id.in_(list(eligible_by_id.keys())),
+                    DispatchOffer.rider_id.in_(list(rider_map.keys())),
                     DispatchOffer.status == OfferStatus.PENDING,
                     DispatchOffer.expires_at > now,
                 )
@@ -221,31 +248,54 @@ class DispatchManager:
             )
             pending_counts = dict(pending_counts_res.all())
 
-            # Selection priority:
-            # 1) Fresh rider (no prior expired offer) with free active+pending capacity
-            # 2) Fresh rider with active_orders < capacity
-            # 3) Cooled-down previously expired rider with free active+pending capacity
-            # 4) Cooled-down previously expired rider with active_orders < capacity
+            # Strictly enforce active_orders + pending_offers < capacity.
+            # Order candidates: fresh riders first, then cooled-down previously expired riders,
+            # preserving nearest distance and preferring least-loaded riders within the same tier.
+            fresh_candidates = []
+            cooldown_candidates = []
+            for cid in eligible_ids:
+                r = rider_map.get(cid)
+                if r is None:
+                    continue
+                if r.active_orders + pending_counts.get(r.id, 0) >= r.capacity:
+                    continue
+                if r.id in cooled_down_riders:
+                    cooldown_candidates.append(r.id)
+                else:
+                    fresh_candidates.append(r.id)
+
+            ordered_candidates = fresh_candidates + cooldown_candidates
+            if not ordered_candidates:
+                await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 0.5})
+                return False
+
+            # Lock the chosen rider row atomically so parallel dispatch workers never exceed
+            # active_orders + pending_offers <= capacity on the same rider.
             chosen_rider: Rider | None = None
-            for prefer_fresh in (True, False):
-                for check_pending in (True, False):
-                    for cid in alive_ids:
-                        r = eligible_by_id.get(cid)
-                        if r is None:
-                            continue
-                        if prefer_fresh and r.id in cooled_down_riders:
-                            continue
-                        if check_pending and (r.active_orders + pending_counts.get(r.id, 0) >= r.capacity):
-                            continue
-                        chosen_rider = r
-                        break
-                    if chosen_rider is not None:
-                        break
-                if chosen_rider is not None:
+            for cand_id in ordered_candidates:
+                locked_res = await db.execute(
+                    select(Rider)
+                    .where(Rider.id == cand_id)
+                    .with_for_update(skip_locked=True)
+                )
+                cand_rider = locked_res.scalar_one_or_none()
+                if cand_rider is None or not cand_rider.is_online:
+                    continue
+
+                live_pending_res = await db.execute(
+                    select(func.count(DispatchOffer.id)).where(
+                        DispatchOffer.rider_id == cand_rider.id,
+                        DispatchOffer.status == OfferStatus.PENDING,
+                        DispatchOffer.expires_at > now,
+                    )
+                )
+                live_pending = int(live_pending_res.scalar() or 0)
+                if cand_rider.active_orders + live_pending < cand_rider.capacity:
+                    chosen_rider = cand_rider
                     break
 
             if chosen_rider is None:
-                await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 2.0})
+                await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 0.5})
                 return False
 
             offer = DispatchOffer(

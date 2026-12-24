@@ -287,14 +287,14 @@ async def test_parallel_offer_acceptance_race_single_winner(client: AsyncClient)
 
 @pytest.mark.asyncio
 async def test_parallel_rider_capacity_race(client: AsyncClient) -> None:
-    """One rider with capacity=1 accepting 2 distinct orders concurrently must accept at most 1."""
+    """Worker respects active+pending <= capacity, and concurrent accepts on capacity=1 allow at most 1."""
     actors = await seed_actors(client, riders=1, capacity=1)
     rider = actors["riders"][0]
 
     order1 = await create_paid_ready_order(client, actors, f"cap1-{uuid.uuid4().hex}")
     order2 = await create_paid_ready_order(client, actors, f"cap2-{uuid.uuid4().hex}")
 
-    # Wait for dispatch worker to emit offers for both orders
+    # Wait briefly for worker: since capacity=1, rider must have AT MOST 1 PENDING offer
     offers: list[dict] = []
     for _ in range(20):
         poll = await client.get(
@@ -303,11 +303,32 @@ async def test_parallel_rider_capacity_race(client: AsyncClient) -> None:
         )
         assert poll.status_code == 200
         offers = poll.json()["offers"]
-        if len(offers) >= 2:
+        if len(offers) >= 1:
             break
         await asyncio.sleep(0.15)
+    await asyncio.sleep(0.4)
+    poll_again = await client.get(
+        f"/api/riders/{rider['id']}/offers",
+        headers={"Authorization": f"Bearer {rider['token']}"},
+    )
+    offers = poll_again.json()["offers"]
+    assert len(offers) == 1, f"Expected strict capacity=1 limit on pending offers, got {offers}"
 
-    assert len(offers) == 2, f"Expected 2 pending offers, got {offers}"
+    # Seed a 2nd competing PENDING offer for the other order to exercise concurrent /accept capacity race
+    other_order_id = order2["id"] if offers[0]["order_id"] == order1["id"] else order1["id"]
+    factory = get_session_factory()
+    extra_offer_id = uuid.uuid4()
+    async with factory() as db:
+        db.add(
+            DispatchOffer(
+                id=extra_offer_id,
+                order_id=uuid.UUID(other_order_id),
+                rider_id=uuid.UUID(rider["id"]),
+                status=OfferStatus.PENDING,
+                expires_at=datetime.now(timezone.utc) + timedelta(seconds=30),
+            )
+        )
+        await db.commit()
 
     r1, r2 = await asyncio.gather(
         client.post(
@@ -315,7 +336,7 @@ async def test_parallel_rider_capacity_race(client: AsyncClient) -> None:
             headers={"Authorization": f"Bearer {rider['token']}"},
         ),
         client.post(
-            f"/api/riders/{rider['id']}/offers/{offers[1]['offer_id']}/accept",
+            f"/api/riders/{rider['id']}/offers/{extra_offer_id}/accept",
             headers={"Authorization": f"Bearer {rider['token']}"},
         ),
     )
