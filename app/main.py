@@ -5,21 +5,29 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.auth import ensure_seeded_admin
 from app.database import dispose_engine, get_engine
 from app.exceptions import register_exception_handlers
 from app.middleware.rate_limit import SlidingWindowRateLimitMiddleware
 from app.redis_client import close_redis, get_redis
 from app.routers import auth, eval as eval_router, health, orders, payments, riders, support
 from app.services.dispatch_worker import DispatchManager
+from app.services.tracking_hub import get_tracking_hub
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Manage DB engine, Redis pool, and background dispatch worker + reaper."""
+    """Manage DB engine, Redis pool, admin seed, shared SSE hub, and background dispatch worker."""
     get_engine()
     get_redis()
+    await ensure_seeded_admin()
+
+    tracking_hub = get_tracking_hub()
+    app.state.tracking_hub = tracking_hub
+    await tracking_hub.start()
+
     dispatch_manager = DispatchManager()
     app.state.dispatch_manager = dispatch_manager
     await dispatch_manager.start()
@@ -27,6 +35,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         await dispatch_manager.stop()
+        await tracking_hub.stop()
         await close_redis()
         await dispose_engine()
 

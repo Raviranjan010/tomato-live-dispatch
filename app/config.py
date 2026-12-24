@@ -1,11 +1,26 @@
 from functools import lru_cache
 import logging
+import re
 import secrets
 
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
+
+
+def normalize_async_database_url(url: str) -> str:
+    """Convert postgres:// or postgresql:// URLs to postgresql+asyncpg:// for SQLAlchemy & Alembic."""
+    if not url:
+        return url
+    normalized = url.strip()
+    if normalized.startswith("postgres://"):
+        normalized = "postgresql+asyncpg://" + normalized[len("postgres://") :]
+    elif normalized.startswith("postgresql://"):
+        normalized = "postgresql+asyncpg://" + normalized[len("postgresql://") :]
+    # asyncpg expects `ssl=` instead of psycopg/libpq `sslmode=`
+    normalized = re.sub(r"([?&])sslmode=", r"\1ssl=", normalized)
+    return normalized
 
 
 class Settings(BaseSettings):
@@ -23,6 +38,9 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_MINUTES: int = 1440
 
+    ADMIN_EMAIL: str = ""
+    ADMIN_PASSWORD: str = ""
+
     ENABLE_EVAL_HOOKS: bool = False
     PAYMENT_WEBHOOK_SECRET: str = "whsec_aiopen_r2_test"
     GEMINI_API_KEY: str = ""
@@ -37,8 +55,14 @@ class Settings(BaseSettings):
     RATE_LIMIT_REQUESTS: int = 1000
     RATE_LIMIT_WINDOW_SECONDS: int = 60
 
-    DB_POOL_SIZE: int = 20
-    DB_MAX_OVERFLOW: int = 20
+    # Sized for free-tier managed PostgreSQL connection limits
+    DB_POOL_SIZE: int = 5
+    DB_MAX_OVERFLOW: int = 10
+
+    @field_validator("DATABASE_URL", mode="before")
+    @classmethod
+    def _normalize_db_url(cls, value: str) -> str:
+        return normalize_async_database_url(value)
 
     @model_validator(mode="after")
     def ensure_jwt_secret(self) -> "Settings":

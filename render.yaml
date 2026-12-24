@@ -1,0 +1,51 @@
+services:
+  - type: web
+    name: tomato-live-backend
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tomato-live-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: tomato-live-redis
+          property: connectionString
+      - key: ENABLE_EVAL_HOOKS
+        value: "true"
+      - key: PAYMENT_WEBHOOK_SECRET
+        value: whsec_aiopen_r2_test
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: DISPATCH_RADIUS_KM
+        value: "5.0"
+      - key: OFFER_TIMEOUT_SECONDS
+        value: "30"
+      - key: OFFER_COOLDOWN_SECONDS
+        value: "30"
+      - key: RIDER_OFFLINE_SECONDS
+        value: "60"
+      - key: DB_POOL_SIZE
+        value: "5"
+      - key: DB_MAX_OVERFLOW
+        value: "10"
+
+  - type: keyvalue
+    name: tomato-live-redis
+    plan: free
+    ipAllowList: []
+
+databases:
+  - name: tomato-live-db
+    plan: free
+    databaseName: tomato_live
+    user: tomato_live

@@ -19,6 +19,7 @@ from app.database import Base, dispose_engine, get_engine, get_session_factory
 from app.main import create_app
 from app.redis_client import close_redis, get_redis
 from app.services.dispatch_worker import DispatchManager
+from app.services.tracking_hub import get_tracking_hub
 
 
 @pytest_asyncio.fixture(scope="session", autouse=True)
@@ -58,6 +59,10 @@ async def clean_state() -> AsyncGenerator[None, None]:
 async def client() -> AsyncGenerator[AsyncClient, None]:
     """Yield an async HTTP client wired to the FastAPI app and dispatch manager."""
     app = create_app()
+    tracking_hub = get_tracking_hub()
+    app.state.tracking_hub = tracking_hub
+    await tracking_hub.start()
+
     dispatch_manager = DispatchManager()
     app.state.dispatch_manager = dispatch_manager
     await dispatch_manager.start()
@@ -67,4 +72,5 @@ async def client() -> AsyncGenerator[AsyncClient, None]:
             yield ac
     finally:
         await dispatch_manager.stop()
+        await tracking_hub.stop()
         await close_redis()

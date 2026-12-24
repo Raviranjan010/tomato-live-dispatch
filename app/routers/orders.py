@@ -29,6 +29,7 @@ from app.schemas import (
 )
 from app.services.geo import compute_order_eta
 from app.services.state_machine import track_channel, transition_order_status
+from app.services.tracking_hub import get_tracking_hub
 
 router = APIRouter(prefix="/api/orders", tags=["orders"])
 
@@ -228,34 +229,33 @@ async def track_order_sse(
         if is_already_terminal:
             return
 
-        redis = get_redis()
-        pubsub = redis.pubsub()
+        hub = get_tracking_hub()
         channel = track_channel(order_id)
-        await pubsub.subscribe(channel)
+        queue = await hub.subscribe(channel)
         try:
             last_keepalive = asyncio.get_running_loop().time()
             while True:
                 if await request.is_disconnected():
                     break
-                msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
-                if msg is not None and msg.get("type") == "message":
-                    raw_data = msg["data"]
-                    yield f"data: {raw_data}\n\n"
-                    try:
-                        parsed = json.loads(raw_data)
-                        if parsed.get("status") in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value):
-                            break
-                    except json.JSONDecodeError:
-                        pass
-                    last_keepalive = asyncio.get_running_loop().time()
-                else:
+                try:
+                    raw_data = await asyncio.wait_for(queue.get(), timeout=1.0)
+                except asyncio.TimeoutError:
                     now_loop = asyncio.get_running_loop().time()
                     if now_loop - last_keepalive >= 15.0:
                         yield ": keepalive\n\n"
                         last_keepalive = now_loop
+                    continue
+
+                yield f"data: {raw_data}\n\n"
+                try:
+                    parsed = json.loads(raw_data)
+                    if parsed.get("status") in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value):
+                        break
+                except json.JSONDecodeError:
+                    pass
+                last_keepalive = asyncio.get_running_loop().time()
         finally:
-            await pubsub.unsubscribe(channel)
-            await pubsub.aclose()
+            hub.unsubscribe(channel, queue)
 
     return StreamingResponse(
         event_generator(),

@@ -1000,3 +1000,51 @@ async def test_restaurant_aware_eta_before_pickup_and_ai_tool_ownership(
     )
     assert delays_resp.status_code == 200
     assert delays_resp.json()["total_active"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_startup_admin_seed_idempotent_login_and_delays_access(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Startup admin seed from ADMIN_EMAIL/ADMIN_PASSWORD is idempotent, can log in, and read /api/support/delays."""
+    from app.auth import ensure_seeded_admin
+    from app.config import normalize_async_database_url
+
+    assert (
+        normalize_async_database_url("postgres://user:pw@host:5432/db?sslmode=require")
+        == "postgresql+asyncpg://user:pw@host:5432/db?ssl=require"
+    )
+    assert (
+        normalize_async_database_url("postgresql://user:pw@host:5432/db")
+        == "postgresql+asyncpg://user:pw@host:5432/db"
+    )
+
+    admin_email = f"ops-admin-{uuid.uuid4().hex[:6]}@tomatolive.local"
+    admin_pw = "SuperStrongAdminPass!2026"
+    monkeypatch.setenv("ADMIN_EMAIL", admin_email)
+    monkeypatch.setenv("ADMIN_PASSWORD", admin_pw)
+    get_settings.cache_clear()
+    try:
+        created_first = await ensure_seeded_admin()
+        created_second = await ensure_seeded_admin()
+        assert created_first is True
+        assert created_second is False
+
+        login_resp = await client.post(
+            "/api/auth/login",
+            json={"email": admin_email, "password": admin_pw},
+        )
+        assert login_resp.status_code == 200, login_resp.text
+        token = login_resp.json()["access_token"]
+        assert login_resp.json()["role"] == "admin"
+
+        delays_resp = await client.get(
+            "/api/support/delays",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert delays_resp.status_code == 200, delays_resp.text
+        assert "orders" in delays_resp.json()
+    finally:
+        monkeypatch.delenv("ADMIN_EMAIL", raising=False)
+        monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+        get_settings.cache_clear()

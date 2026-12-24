@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import logging
 import uuid
 
 import bcrypt
@@ -7,13 +8,15 @@ import jwt
 from fastapi import Depends, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.database import get_db
+from app.database import get_db, get_session_factory
 from app.exceptions import AppException
 from app.models import User, UserRole
 
+logger = logging.getLogger(__name__)
 _bearer_scheme = HTTPBearer(auto_error=False)
 
 
@@ -108,3 +111,35 @@ def extract_actor_key_from_header(auth_header: str | None) -> str | None:
         return f"actor:{sub}" if sub else None
     except jwt.PyJWTError:
         return None
+
+
+async def ensure_seeded_admin() -> bool:
+    """Idempotently seed one admin user from ADMIN_EMAIL and ADMIN_PASSWORD on startup."""
+    settings = get_settings()
+    email = settings.ADMIN_EMAIL.strip()
+    password = settings.ADMIN_PASSWORD
+    if not email or not password:
+        return False
+
+    factory = get_session_factory()
+    async with factory() as db:
+        existing = await db.execute(select(User.id).where(User.email == email))
+        if existing.scalar_one_or_none() is not None:
+            return False
+
+        db.add(
+            User(
+                id=uuid.uuid4(),
+                role=UserRole.admin,
+                email=email,
+                password_hash=hash_password(password),
+                name="Platform Admin",
+            )
+        )
+        try:
+            await db.commit()
+            logger.info("Seeded admin account for %s", email)
+            return True
+        except IntegrityError:
+            await db.rollback()
+            return False
