@@ -27,7 +27,10 @@ async def register(
     body: RegisterRequest,
     db: AsyncSession = Depends(get_db),
 ) -> TokenResponse:
-    """Register a user (customer, restaurant, rider, or admin) and return a JWT."""
+    """Register a user (customer, restaurant, or rider) and return a JWT."""
+    if body.role == UserRole.admin:
+        raise AppException(403, "FORBIDDEN", "Admin accounts cannot be self-registered")
+
     existing = await db.execute(select(User.id).where(User.email == body.email))
     if existing.scalar_one_or_none() is not None:
         raise AppException(409, "EMAIL_ALREADY_EXISTS", f"Email {body.email} is already registered")

@@ -284,7 +284,7 @@ el("btn-pay-order").addEventListener("click", async () => {
     const rawBody = JSON.stringify({
       id: `evt_ui_${crypto.randomUUID()}`,
       type: "payment.succeeded",
-      data: { order_id: state.activeOrder.id },
+      data: { order_id: state.activeOrder.id, amount: state.activeOrder.total },
     });
     const ts = Math.floor(Date.now() / 1000);
     const sig = await signWebhook(secret, ts, rawBody);

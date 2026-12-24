@@ -166,16 +166,31 @@ class DispatchManager:
                 await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 2.0})
                 return False
 
-            # Exclude riders who already rejected/expired/have pending offer for this order
+            # Exclude riders with active PENDING/REJECTED offers or EXPIRED offers still inside cooldown.
+            # Riders whose expired cooldown elapsed become eligible again so orders never get stuck forever.
+            cooldown_cutoff = now - timedelta(seconds=settings.OFFER_COOLDOWN_SECONDS)
             prior_offers_res = await db.execute(
-                select(DispatchOffer.rider_id).where(
+                select(
+                    DispatchOffer.rider_id,
+                    DispatchOffer.status,
+                    DispatchOffer.expires_at,
+                ).where(
                     DispatchOffer.order_id == order.id,
                     DispatchOffer.status.in_(
                         [OfferStatus.EXPIRED, OfferStatus.REJECTED, OfferStatus.PENDING]
                     ),
                 )
             )
-            excluded_riders = set(prior_offers_res.scalars().all())
+            excluded_riders: set[uuid.UUID] = set()
+            cooled_down_riders: set[uuid.UUID] = set()
+            for r_id, o_status, o_exp in prior_offers_res.all():
+                if o_status in (OfferStatus.PENDING, OfferStatus.REJECTED):
+                    excluded_riders.add(r_id)
+                elif o_status == OfferStatus.EXPIRED:
+                    if o_exp > cooldown_cutoff:
+                        excluded_riders.add(r_id)
+                    else:
+                        cooled_down_riders.add(r_id)
 
             # Fetch eligible riders from PostgreSQL
             riders_res = await db.execute(
@@ -206,21 +221,28 @@ class DispatchManager:
             )
             pending_counts = dict(pending_counts_res.all())
 
+            # Selection priority:
+            # 1) Fresh rider (no prior expired offer) with free active+pending capacity
+            # 2) Fresh rider with active_orders < capacity
+            # 3) Cooled-down previously expired rider with free active+pending capacity
+            # 4) Cooled-down previously expired rider with active_orders < capacity
             chosen_rider: Rider | None = None
-            for cid in alive_ids:
-                r = eligible_by_id.get(cid)
-                if r is None:
-                    continue
-                if r.active_orders + pending_counts.get(r.id, 0) < r.capacity:
-                    chosen_rider = r
-                    break
-
-            if chosen_rider is None:
-                for cid in alive_ids:
-                    r = eligible_by_id.get(cid)
-                    if r is not None:
+            for prefer_fresh in (True, False):
+                for check_pending in (True, False):
+                    for cid in alive_ids:
+                        r = eligible_by_id.get(cid)
+                        if r is None:
+                            continue
+                        if prefer_fresh and r.id in cooled_down_riders:
+                            continue
+                        if check_pending and (r.active_orders + pending_counts.get(r.id, 0) >= r.capacity):
+                            continue
                         chosen_rider = r
                         break
+                    if chosen_rider is not None:
+                        break
+                if chosen_rider is not None:
+                    break
 
             if chosen_rider is None:
                 await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 2.0})
@@ -271,6 +293,26 @@ class DispatchManager:
                 )
                 requeue_order_ids = {str(oid) for oid in ready_orders_res.scalars().all()}
 
+            # Lost queue job recovery: find READY unassigned orders older than 4s with no active PENDING offer
+            lost_cutoff = now - timedelta(seconds=4)
+            active_pending_subq = (
+                select(DispatchOffer.order_id)
+                .where(
+                    DispatchOffer.status == OfferStatus.PENDING,
+                    DispatchOffer.expires_at > now,
+                )
+                .scalar_subquery()
+            )
+            orphan_res = await db.execute(
+                select(Order.id).where(
+                    Order.status == OrderStatus.READY,
+                    Order.assigned_rider_id.is_(None),
+                    Order.updated_at <= lost_cutoff,
+                    Order.id.notin_(active_pending_subq),
+                )
+            )
+            orphan_order_ids = [str(oid) for oid in orphan_res.scalars().all()]
+
             # Keep DB is_online flag synchronized when heartbeats age past RIDER_OFFLINE_SECONDS
             offline_cutoff = now - timedelta(seconds=settings.RIDER_OFFLINE_SECONDS)
             await db.execute(
@@ -284,6 +326,15 @@ class DispatchManager:
             )
 
             await db.commit()
+
+        for oid in orphan_order_ids:
+            if oid in requeue_order_ids:
+                continue
+            in_retry = await redis.zscore(DISPATCH_RETRY_ZSET, oid)
+            if in_retry is None:
+                claimed = await redis.set(f"dispatch:requeue_guard:{oid}", "1", ex=4, nx=True)
+                if claimed:
+                    requeue_order_ids.add(oid)
 
         if requeue_order_ids:
             pipe = redis.pipeline()

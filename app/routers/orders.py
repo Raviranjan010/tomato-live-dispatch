@@ -27,7 +27,7 @@ from app.schemas import (
     OrderStatusUpdateRequest,
     OrderStatusUpdateResponse,
 )
-from app.services.geo import estimate_eta_minutes
+from app.services.geo import compute_order_eta
 from app.services.state_machine import track_channel, transition_order_status
 
 router = APIRouter(prefix="/api/orders", tags=["orders"])
@@ -197,14 +197,12 @@ async def track_order_sse(
         rider_res = await db.execute(select(Rider).where(Rider.id == order.assigned_rider_id))
         rider = rider_res.scalar_one_or_none()
 
+    rest_res = await db.execute(select(Restaurant).where(Restaurant.id == order.restaurant_id))
+    restaurant = rest_res.scalar_one_or_none()
+
     rider_lat = rider.lat if rider else None
     rider_lng = rider.lng if rider else None
-    distance_km = None
-    eta_minutes = None
-    if rider_lat is not None and rider_lng is not None:
-        distance_km, eta_minutes = estimate_eta_minutes(
-            rider_lat, rider_lng, order.delivery_lat, order.delivery_lng
-        )
+    distance_km, eta_minutes = compute_order_eta(order, rider, restaurant)
 
     initial_snapshot = {
         "event": "snapshot",
@@ -221,6 +219,9 @@ async def track_order_sse(
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
     is_already_terminal = order.status in (OrderStatus.DELIVERED, OrderStatus.CANCELLED)
+
+    # Release the DB connection back to the pool before starting the long-lived SSE stream
+    await db.close()
 
     async def event_generator():
         yield f"data: {json.dumps(initial_snapshot)}\n\n"

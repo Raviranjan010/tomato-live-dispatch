@@ -9,7 +9,7 @@ from app.auth import ActorContext, get_current_actor
 from app.config import get_settings
 from app.database import get_db
 from app.exceptions import AppException
-from app.models import DispatchOffer, OfferStatus, Order, OrderStatus, Rider, UserRole
+from app.models import DispatchOffer, OfferStatus, Order, OrderStatus, Restaurant, Rider, UserRole
 from app.redis_client import get_redis
 from app.schemas import (
     AcceptOfferResponse,
@@ -60,6 +60,11 @@ async def update_rider_location(
         )
     )
     active_orders = active_orders_res.scalars().all()
+    rest_ids = {o.restaurant_id for o in active_orders}
+    restaurants_by_id: dict[uuid.UUID, Restaurant] = {}
+    if rest_ids:
+        rest_res = await db.execute(select(Restaurant).where(Restaurant.id.in_(list(rest_ids))))
+        restaurants_by_id = {r.id: r for r in rest_res.scalars().all()}
     await db.commit()
 
     redis = get_redis()
@@ -67,7 +72,13 @@ async def update_rider_location(
     await redis.set(f"rider:alive:{rider_id}", "1", ex=settings.RIDER_OFFLINE_SECONDS)
 
     for order in active_orders:
-        await publish_order_tracking_event(redis, order, rider, event_type="location_update")
+        await publish_order_tracking_event(
+            redis,
+            order,
+            rider,
+            event_type="location_update",
+            restaurant=restaurants_by_id.get(order.restaurant_id),
+        )
 
     return RiderLocationResponse(
         rider_id=rider.id,
@@ -118,15 +129,32 @@ async def accept_dispatch_offer(
     _assert_rider_access(rider_id, actor)
     now = datetime.now(timezone.utc)
 
-    # 1. Lock dispatch_offer row (FOR UPDATE)
+    # 0. Resolve offer's order_id without locking first so canonical lock order
+    # matches cancel/dispatch: Order -> DispatchOffer -> Rider (deadlock-free).
+    meta_res = await db.execute(
+        select(DispatchOffer.order_id, DispatchOffer.rider_id).where(DispatchOffer.id == offer_id)
+    )
+    meta = meta_res.first()
+    if meta is None:
+        raise AppException(404, "OFFER_NOT_FOUND", f"Dispatch offer {offer_id} not found")
+    if meta.rider_id != rider_id:
+        raise AppException(403, "FORBIDDEN", "Offer does not belong to this rider")
+
+    # 1. Lock order row FIRST (FOR UPDATE)
+    order_res = await db.execute(
+        select(Order).where(Order.id == meta.order_id).with_for_update()
+    )
+    order = order_res.scalar_one_or_none()
+    if order is None:
+        raise AppException(404, "ORDER_NOT_FOUND", "Associated order not found")
+
+    # 2. Lock dispatch_offer row SECOND (FOR UPDATE)
     offer_res = await db.execute(
         select(DispatchOffer).where(DispatchOffer.id == offer_id).with_for_update()
     )
     offer = offer_res.scalar_one_or_none()
     if offer is None:
         raise AppException(404, "OFFER_NOT_FOUND", f"Dispatch offer {offer_id} not found")
-    if offer.rider_id != rider_id:
-        raise AppException(403, "FORBIDDEN", "Offer does not belong to this rider")
     if offer.status != OfferStatus.PENDING:
         raise AppException(409, "OFFER_NOT_PENDING", f"Offer is already {offer.status.value}")
     if offer.expires_at <= now:
@@ -134,22 +162,14 @@ async def accept_dispatch_offer(
         await db.commit()
         raise AppException(409, "OFFER_EXPIRED", "Dispatch offer has expired")
 
-    # 2. Lock order row (FOR UPDATE)
-    order_res = await db.execute(
-        select(Order).where(Order.id == offer.order_id).with_for_update()
-    )
-    order = order_res.scalar_one_or_none()
-    if order is None:
-        raise AppException(404, "ORDER_NOT_FOUND", "Associated order not found")
     if order.status != OrderStatus.READY:
         raise AppException(409, "ORDER_NOT_DISPATCHABLE", f"Order is in {order.status.value} status")
     if order.assigned_rider_id is not None:
-        # Expire this losing contender's offer cleanly without deadlocking the winner
         offer.status = OfferStatus.EXPIRED
         await db.commit()
         raise AppException(409, "ORDER_ALREADY_ASSIGNED", "Order has already been assigned to a rider")
 
-    # 3. Lock rider row (FOR UPDATE)
+    # 3. Lock rider row THIRD (FOR UPDATE)
     rider_res = await db.execute(
         select(Rider).where(Rider.id == rider_id).with_for_update()
     )
@@ -165,8 +185,6 @@ async def accept_dispatch_offer(
 
     # 4. Atomic updates within the same transaction
     offer.status = OfferStatus.ACCEPTED
-    # Use SKIP LOCKED so concurrent contenders waiting on the order row never deadlock;
-    # any locked contender will expire its own offer once it sees assigned_rider_id != None.
     sibling_ids_res = await db.execute(
         select(DispatchOffer.id)
         .where(
@@ -187,10 +205,15 @@ async def accept_dispatch_offer(
     order.updated_at = now
     rider.active_orders += 1
 
+    rest_res = await db.execute(select(Restaurant).where(Restaurant.id == order.restaurant_id))
+    restaurant = rest_res.scalar_one_or_none()
+
     await db.commit()
 
     redis = get_redis()
-    await publish_order_tracking_event(redis, order, rider, event_type="rider_assigned")
+    await publish_order_tracking_event(
+        redis, order, rider, event_type="rider_assigned", restaurant=restaurant
+    )
 
     return AcceptOfferResponse(
         offer_id=offer.id,

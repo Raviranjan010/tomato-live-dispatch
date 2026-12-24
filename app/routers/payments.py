@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 import hashlib
 import hmac
 import json
@@ -13,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.database import get_db
 from app.exceptions import AppException
-from app.models import Order, OrderEvent, PaymentStatus, Rider, WebhookEvent
+from app.models import Order, OrderEvent, PaymentStatus, Restaurant, Rider, WebhookEvent
 from app.redis_client import get_redis
 from app.services.state_machine import publish_order_tracking_event
 
@@ -120,10 +121,37 @@ async def payment_webhook(
             await db.rollback()
             raise AppException(404, "ORDER_NOT_FOUND", f"Order {order_uuid} not found")
 
-        new_payment_status = PaymentStatus.PAID if event_type == "payment.succeeded" else PaymentStatus.FAILED
-        order.payment_status = new_payment_status
-        order.updated_at = datetime.now(timezone.utc)
-        updated_payment_status = new_payment_status.value
+        if event_type == "payment.succeeded":
+            raw_amount = data_obj.get("amount") if "amount" in data_obj else payload.get("amount")
+            if raw_amount is not None:
+                try:
+                    paid_amount = Decimal(str(raw_amount))
+                except InvalidOperation as exc:
+                    await db.rollback()
+                    raise AppException(400, "INVALID_AMOUNT", "Invalid payment amount") from exc
+                expected_total = order.total
+                if paid_amount < expected_total:
+                    await db.rollback()
+                    raise AppException(
+                        400,
+                        "PAYMENT_AMOUNT_MISMATCH",
+                        f"Paid amount {paid_amount} is less than order total {expected_total}",
+                    )
+
+            order.payment_status = PaymentStatus.PAID
+            order.updated_at = datetime.now(timezone.utc)
+            updated_payment_status = PaymentStatus.PAID.value
+            reason = f"Webhook {event_type} ({event_id})"
+        else:
+            # Never downgrade an already PAID order on a late payment.failed webhook
+            if order.payment_status == PaymentStatus.PAID:
+                updated_payment_status = PaymentStatus.PAID.value
+                reason = f"Ignored late {event_type} ({event_id}) on PAID order"
+            else:
+                order.payment_status = PaymentStatus.FAILED
+                order.updated_at = datetime.now(timezone.utc)
+                updated_payment_status = PaymentStatus.FAILED.value
+                reason = f"Webhook {event_type} ({event_id})"
 
         db.add(
             OrderEvent(
@@ -131,7 +159,7 @@ async def payment_webhook(
                 from_status=order.status.value,
                 to_status=order.status.value,
                 actor_id=None,
-                reason=f"Webhook {event_type} ({event_id})",
+                reason=reason,
             )
         )
 
@@ -142,8 +170,12 @@ async def payment_webhook(
         if order.assigned_rider_id is not None:
             r_res = await db.execute(select(Rider).where(Rider.id == order.assigned_rider_id))
             rider = r_res.scalar_one_or_none()
+        rest_res = await db.execute(select(Restaurant).where(Restaurant.id == order.restaurant_id))
+        restaurant = rest_res.scalar_one_or_none()
         redis = get_redis()
-        await publish_order_tracking_event(redis, order, rider, event_type=event_type)
+        await publish_order_tracking_event(
+            redis, order, rider, event_type=event_type, restaurant=restaurant
+        )
 
     return {
         "status": "processed",

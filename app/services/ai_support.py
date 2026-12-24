@@ -8,6 +8,7 @@ from google.genai import types
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.auth import ActorContext
 from app.config import get_settings
 from app.models import (
     DispatchOffer,
@@ -18,9 +19,10 @@ from app.models import (
     PaymentStatus,
     Restaurant,
     Rider,
+    UserRole,
 )
 from app.redis_client import get_redis
-from app.services.geo import estimate_eta_minutes
+from app.services.geo import compute_order_eta
 
 logger = logging.getLogger(__name__)
 
@@ -29,8 +31,8 @@ _SYSTEM_INSTRUCTION = (
     "CRITICAL RULES: Never invent, guess, or fabricate an order status, payment status, "
     "rider location, ETA, or delay reason. You MUST invoke the provided tools "
     "(`get_order_status`, `get_rider_location`, `classify_delay_reason`) to look up "
-    "live PostgreSQL and Redis state before answering. If an order or rider is not found, "
-    "state clearly that it was not found. Keep responses concise, accurate, and grounded in tool output."
+    "live PostgreSQL and Redis state before answering. If an order or rider is not found "
+    "or access is denied, state that clearly. Keep responses concise, accurate, and grounded in tool output."
 )
 
 _TOOL_DECLARATIONS = [
@@ -79,8 +81,24 @@ _TOOL_DECLARATIONS = [
 ]
 
 
-async def get_order_status_tool(db: AsyncSession, order_id: str) -> dict[str, Any]:
-    """Tool: fetch grounded order state and recent events from PostgreSQL."""
+def _actor_owns_order(order: Order, actor: ActorContext | None) -> bool:
+    if actor is None or actor.role == UserRole.admin:
+        return True
+    if actor.role == UserRole.customer and order.customer_id == actor.id:
+        return True
+    if actor.role == UserRole.restaurant and order.restaurant_id == actor.id:
+        return True
+    if actor.role == UserRole.rider and order.assigned_rider_id == actor.id:
+        return True
+    return False
+
+
+async def get_order_status_tool(
+    db: AsyncSession,
+    order_id: str,
+    actor: ActorContext | None = None,
+) -> dict[str, Any]:
+    """Tool: fetch grounded order state and recent events from PostgreSQL (ownership checked)."""
     try:
         oid = uuid.UUID(order_id)
     except ValueError:
@@ -90,6 +108,8 @@ async def get_order_status_tool(db: AsyncSession, order_id: str) -> dict[str, An
     order = res.scalar_one_or_none()
     if order is None:
         return {"found": False, "error": f"Order {order_id} not found"}
+    if not _actor_owns_order(order, actor):
+        return {"found": False, "error": "Access denied for this order"}
 
     rest_res = await db.execute(select(Restaurant).where(Restaurant.id == order.restaurant_id))
     restaurant = rest_res.scalar_one_or_none()
@@ -133,12 +153,43 @@ async def get_order_status_tool(db: AsyncSession, order_id: str) -> dict[str, An
     }
 
 
-async def get_rider_location_tool(db: AsyncSession, rider_id: str) -> dict[str, Any]:
-    """Tool: fetch live rider location and heartbeat from Redis + PostgreSQL."""
+async def get_rider_location_tool(
+    db: AsyncSession,
+    rider_id: str,
+    actor: ActorContext | None = None,
+) -> dict[str, Any]:
+    """Tool: fetch live rider location and heartbeat from Redis + PostgreSQL (ownership checked)."""
     try:
         rid = uuid.UUID(rider_id)
     except ValueError:
         return {"found": False, "error": f"Invalid rider_id UUID: {rider_id}"}
+
+    if actor is not None and actor.role != UserRole.admin:
+        if actor.role == UserRole.rider:
+            if actor.id != rid:
+                return {"found": False, "error": "Access denied for this rider"}
+        elif actor.role == UserRole.customer:
+            link_res = await db.execute(
+                select(Order.id).where(
+                    Order.customer_id == actor.id,
+                    Order.assigned_rider_id == rid,
+                    Order.status.in_([OrderStatus.ACCEPTED, OrderStatus.READY, OrderStatus.PICKED_UP]),
+                ).limit(1)
+            )
+            if link_res.first() is None:
+                return {"found": False, "error": "Access denied for this rider"}
+        elif actor.role == UserRole.restaurant:
+            link_res = await db.execute(
+                select(Order.id).where(
+                    Order.restaurant_id == actor.id,
+                    Order.assigned_rider_id == rid,
+                    Order.status.in_([OrderStatus.ACCEPTED, OrderStatus.READY, OrderStatus.PICKED_UP]),
+                ).limit(1)
+            )
+            if link_res.first() is None:
+                return {"found": False, "error": "Access denied for this rider"}
+        else:
+            return {"found": False, "error": "Access denied for this rider"}
 
     res = await db.execute(select(Rider).where(Rider.id == rid))
     rider = res.scalar_one_or_none()
@@ -168,8 +219,12 @@ async def get_rider_location_tool(db: AsyncSession, rider_id: str) -> dict[str, 
     }
 
 
-async def classify_delay_reason_tool(db: AsyncSession, order_id: str) -> dict[str, Any]:
-    """Tool: classify delay cause from live DB & Redis signals."""
+async def classify_delay_reason_tool(
+    db: AsyncSession,
+    order_id: str,
+    actor: ActorContext | None = None,
+) -> dict[str, Any]:
+    """Tool: classify delay cause from live DB & Redis signals (ownership checked)."""
     try:
         oid = uuid.UUID(order_id)
     except ValueError:
@@ -179,6 +234,8 @@ async def classify_delay_reason_tool(db: AsyncSession, order_id: str) -> dict[st
     order = res.scalar_one_or_none()
     if order is None:
         return {"found": False, "delay_classification": "ORDER_NOT_FOUND", "reason": f"Order {order_id} not found"}
+    if not _actor_owns_order(order, actor):
+        return {"found": False, "delay_classification": "FORBIDDEN", "reason": "Access denied for this order"}
 
     now = datetime.now(timezone.utc)
     redis = get_redis()
@@ -274,6 +331,8 @@ async def classify_delay_reason_tool(db: AsyncSession, order_id: str) -> dict[st
     # Order has an assigned rider (READY or PICKED_UP)
     rider_res = await db.execute(select(Rider).where(Rider.id == order.assigned_rider_id))
     rider = rider_res.scalar_one_or_none()
+    rest_res = await db.execute(select(Restaurant).where(Restaurant.id == order.restaurant_id))
+    restaurant = rest_res.scalar_one_or_none()
     alive_ttl = await redis.ttl(f"rider:alive:{order.assigned_rider_id}")
 
     if alive_ttl <= 0 or rider is None or not rider.is_online:
@@ -288,12 +347,7 @@ async def classify_delay_reason_tool(db: AsyncSession, order_id: str) -> dict[st
             },
         }
 
-    dist_km = None
-    eta_min = None
-    if rider.lat is not None and rider.lng is not None:
-        dist_km, eta_min = estimate_eta_minutes(
-            rider.lat, rider.lng, order.delivery_lat, order.delivery_lng
-        )
+    dist_km, eta_min = compute_order_eta(order, rider, restaurant)
 
     if order.status == OrderStatus.READY:
         return {
@@ -303,7 +357,7 @@ async def classify_delay_reason_tool(db: AsyncSession, order_id: str) -> dict[st
             "reason": "Rider is assigned and heading to pick up the ready order.",
             "evidence": {
                 "assigned_rider_id": str(order.assigned_rider_id),
-                "distance_to_drop_km": dist_km,
+                "distance_km": dist_km,
                 "eta_minutes": eta_min,
             },
         }
@@ -324,17 +378,57 @@ async def classify_delay_reason_tool(db: AsyncSession, order_id: str) -> dict[st
     }
 
 
+async def get_ops_delay_summary(
+    db: AsyncSession,
+    actor: ActorContext,
+    limit: int = 100,
+) -> dict[str, Any]:
+    """Return bulk delay classifications across active non-terminal orders for ops/restaurant review."""
+    stmt = (
+        select(Order)
+        .where(Order.status.notin_([OrderStatus.DELIVERED, OrderStatus.CANCELLED]))
+        .order_by(Order.created_at.asc())
+        .limit(limit)
+    )
+    if actor.role == UserRole.restaurant:
+        stmt = stmt.where(Order.restaurant_id == actor.id)
+    elif actor.role == UserRole.customer:
+        stmt = stmt.where(Order.customer_id == actor.id)
+    elif actor.role == UserRole.rider:
+        stmt = stmt.where(Order.assigned_rider_id == actor.id)
+
+    orders = (await db.execute(stmt)).scalars().all()
+    items: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
+    for order in orders:
+        res = await classify_delay_reason_tool(db, str(order.id), actor=actor)
+        cls = str(res.get("delay_classification", "UNKNOWN"))
+        counts[cls] = counts.get(cls, 0) + 1
+        items.append(
+            {
+                "order_id": str(order.id),
+                "status": order.status.value,
+                "payment_status": order.payment_status.value,
+                "delay_classification": cls,
+                "reason": res.get("reason"),
+                "evidence": res.get("evidence", {}),
+            }
+        )
+    return {"total_active": len(items), "summary": counts, "orders": items}
+
+
 async def _execute_tool_call(
     db: AsyncSession,
     name: str,
     args: dict[str, Any],
+    actor: ActorContext | None = None,
 ) -> dict[str, Any]:
     if name == "get_order_status":
-        return await get_order_status_tool(db, str(args.get("order_id", "")))
+        return await get_order_status_tool(db, str(args.get("order_id", "")), actor=actor)
     if name == "get_rider_location":
-        return await get_rider_location_tool(db, str(args.get("rider_id", "")))
+        return await get_rider_location_tool(db, str(args.get("rider_id", "")), actor=actor)
     if name == "classify_delay_reason":
-        return await classify_delay_reason_tool(db, str(args.get("order_id", "")))
+        return await classify_delay_reason_tool(db, str(args.get("order_id", "")), actor=actor)
     return {"error": f"Unknown tool: {name}"}
 
 
@@ -342,8 +436,9 @@ async def ask_support_assistant(
     db: AsyncSession,
     question: str,
     order_id: uuid.UUID | None = None,
+    actor: ActorContext | None = None,
 ) -> dict[str, Any]:
-    """Run Gemini tool-calling loop with grounded DB/Redis tools (and safe fallback if API key absent)."""
+    """Run Gemini tool-calling loop with grounded DB/Redis tools (ownership-enforced)."""
     settings = get_settings()
     tool_calls_executed: list[str] = []
     grounded_data: dict[str, Any] = {}
@@ -392,7 +487,7 @@ async def ask_support_assistant(
                 for call in fn_calls:
                     fn_name = call.name or ""
                     fn_args = dict(call.args or {})
-                    result = await _execute_tool_call(db, fn_name, fn_args)
+                    result = await _execute_tool_call(db, fn_name, fn_args, actor=actor)
                     tool_calls_executed.append(fn_name)
                     grounded_data[fn_name] = result
                     if fn_name == "classify_delay_reason" and "delay_classification" in result:
@@ -405,7 +500,7 @@ async def ask_support_assistant(
 
             # Ensure delay_classification is populated whenever order_id is known
             if delay_classification == "UNKNOWN" and order_id is not None:
-                delay_res = await classify_delay_reason_tool(db, str(order_id))
+                delay_res = await classify_delay_reason_tool(db, str(order_id), actor=actor)
                 tool_calls_executed.append("classify_delay_reason")
                 grounded_data["classify_delay_reason"] = delay_res
                 delay_classification = str(delay_res.get("delay_classification", "UNKNOWN"))
@@ -431,20 +526,20 @@ async def ask_support_assistant(
             "grounded_data": grounded_data,
         }
 
-    order_info = await get_order_status_tool(db, str(order_id))
+    order_info = await get_order_status_tool(db, str(order_id), actor=actor)
     tool_calls_executed.append("get_order_status")
     grounded_data["get_order_status"] = order_info
 
     if not order_info.get("found"):
         return {
             "order_id": order_id,
-            "answer": f"Order {order_id} was not found in the system.",
+            "answer": f"Order {order_id} was not found or access was denied.",
             "delay_classification": "ORDER_NOT_FOUND",
             "tool_calls_executed": tool_calls_executed,
             "grounded_data": grounded_data,
         }
 
-    delay_info = await classify_delay_reason_tool(db, str(order_id))
+    delay_info = await classify_delay_reason_tool(db, str(order_id), actor=actor)
     tool_calls_executed.append("classify_delay_reason")
     grounded_data["classify_delay_reason"] = delay_info
     delay_classification = str(delay_info.get("delay_classification", "UNKNOWN"))
@@ -452,7 +547,7 @@ async def ask_support_assistant(
     rider_summary = ""
     assigned_rider_id = order_info.get("assigned_rider_id")
     if assigned_rider_id:
-        rider_info = await get_rider_location_tool(db, assigned_rider_id)
+        rider_info = await get_rider_location_tool(db, assigned_rider_id, actor=actor)
         tool_calls_executed.append("get_rider_location")
         grounded_data["get_rider_location"] = rider_info
         if rider_info.get("found"):

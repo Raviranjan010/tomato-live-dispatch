@@ -16,10 +16,11 @@ from app.models import (
     OrderEvent,
     OrderStatus,
     PaymentStatus,
+    Restaurant,
     Rider,
     UserRole,
 )
-from app.services.geo import estimate_eta_minutes
+from app.services.geo import compute_order_eta
 
 DISPATCH_QUEUE_KEY = "dispatch:queue"
 DISPATCH_RETRY_ZSET = "dispatch:retry"
@@ -48,20 +49,12 @@ async def publish_order_tracking_event(
     order: Order,
     rider: Rider | None = None,
     event_type: str = "status_update",
+    restaurant: Restaurant | None = None,
 ) -> None:
     """Publish live order status, rider coordinates, and Haversine ETA to Redis Pub/Sub."""
     rider_lat = rider.lat if rider else None
     rider_lng = rider.lng if rider else None
-    distance_km = None
-    eta_minutes = None
-
-    if rider_lat is not None and rider_lng is not None:
-        distance_km, eta_minutes = estimate_eta_minutes(
-            rider_lat,
-            rider_lng,
-            order.delivery_lat,
-            order.delivery_lng,
-        )
+    distance_km, eta_minutes = compute_order_eta(order, rider, restaurant)
 
     payload = {
         "event": event_type,
@@ -220,6 +213,9 @@ async def transition_order_status(
         rider_res = await db.execute(select(Rider).where(Rider.id == order.assigned_rider_id))
         assigned_rider = rider_res.scalar_one_or_none()
 
+    rest_res = await db.execute(select(Restaurant).where(Restaurant.id == order.restaurant_id))
+    restaurant = rest_res.scalar_one_or_none()
+
     db.add(
         OrderEvent(
             order_id=order.id,
@@ -236,5 +232,7 @@ async def transition_order_status(
     if enqueue_dispatch:
         await redis.rpush(DISPATCH_QUEUE_KEY, str(order.id))
 
-    await publish_order_tracking_event(redis, order, assigned_rider, event_type="status_update")
+    await publish_order_tracking_event(
+        redis, order, assigned_rider, event_type="status_update", restaurant=restaurant
+    )
     return order, from_status

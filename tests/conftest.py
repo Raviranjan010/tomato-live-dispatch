@@ -9,6 +9,7 @@ from sqlalchemy import text
 # Ensure test environment defaults before importing app modules
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/tomato_live_test")
 os.environ.setdefault("REDIS_URL", "redis://127.0.0.1:6379/15")
+os.environ.setdefault("JWT_SECRET", "test_session_jwt_secret_fixed_for_pytest")
 os.environ.setdefault("ENABLE_EVAL_HOOKS", "true")
 os.environ.setdefault("PAYMENT_WEBHOOK_SECRET", "whsec_aiopen_r2_test")
 os.environ.setdefault("RATE_LIMIT_REQUESTS", "5000")
