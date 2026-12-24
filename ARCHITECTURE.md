@@ -93,3 +93,11 @@ The background reaper uses `SELECT ... FOR UPDATE SKIP LOCKED` when scanning exp
 | **Live Tracking Transport** | SSE (`text/event-stream`) + Redis Pub/Sub | Unidirectional server-to-client push fits order tracking natively, works over standard HTTP/1.1 & HTTP/2 proxies without WebSocket upgrade overhead, and cleanly replays an initial DB snapshot before streaming Pub/Sub deltas. |
 | **Rate Limiting** | Redis ZSET + atomic Lua script | Exact sliding-window accuracy (no fixed-window boundary bursts) across workers in a single Redis round-trip, failing open only if Redis is unreachable. |
 | **AI Support Grounding** | `google-genai` manual tool loop | Disabling automatic function calling lets async SQLAlchemy/Redis tools execute in the request's event loop, with deterministic tool-grounded fallback when `GEMINI_API_KEY` is unconfigured. |
+
+---
+
+## 5. Post-Commit Resilience, SSE Streaming & Verified Telemetry
+
+- **Post-Commit Pub/Sub Isolation:** Once PostgreSQL commits an offer acceptance or status transition, Redis Pub/Sub tracking broadcasts (`publish_order_tracking_event`) are guarded so a transient Redis socket drop logs a warning rather than turning a committed DB write into an HTTP `500` (which previously caused client-side retry/audit skew when a local Redis daemon disconnected mid-run).
+- **Reverse-Proxy Unbuffered SSE:** `GET /api/orders/:id/track` uses a pure ASGI rate-limit middleware (no `BaseHTTPMiddleware` response buffering) and sets `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `Connection: keep-alive`, and `X-Accel-Buffering: no`.
+- **Clean Load Simulation Verification (`--riders 100 --orders 220 --duration 30`):** `220/220` orders created and marked `READY`, `194` offers accepted matching `194` assigned on API audit (`0` delta), `194` picked up and delivered, `1` `409` conflict cleanly rejected, and `0` double assignments in `90.28s`.

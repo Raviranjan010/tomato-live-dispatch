@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 import json
+import logging
 import uuid
 
 import redis.asyncio as aioredis
@@ -34,6 +35,7 @@ _VALID_FORWARD_TRANSITIONS: dict[OrderStatus, set[OrderStatus]] = {
 }
 
 _TERMINAL_STATUSES = {OrderStatus.DELIVERED, OrderStatus.CANCELLED}
+logger = logging.getLogger(__name__)
 
 
 def track_channel(order_id: uuid.UUID | str) -> str:
@@ -75,7 +77,10 @@ async def publish_order_tracking_event(
         "eta_minutes": eta_minutes,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
-    await redis.publish(track_channel(order.id), json.dumps(payload))
+    try:
+        await redis.publish(track_channel(order.id), json.dumps(payload))
+    except Exception as exc:
+        logger.warning("Failed to publish tracking event for order %s: %s", order.id, exc)
 
 
 async def transition_order_status(

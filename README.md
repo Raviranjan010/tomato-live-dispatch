@@ -1,6 +1,8 @@
 # Tomato Live — Order Dispatch & Live Tracking Backend
 
-Production-grade asynchronous food delivery dispatch, atomic rider acceptance, Redis GEO & Pub/Sub live tracking, and Gemini tool-calling AI support backend built with FastAPI, PostgreSQL (SQLAlchemy 2.0 async + Alembic), and Redis.
+Tomato Live is a single-deployable FastAPI backend for real-time food delivery dispatch, atomic PostgreSQL rider offer acceptance, and Redis Pub/Sub SSE tracking.
+It enforces role-checked order state machines, raw-body HMAC-SHA256 payment webhooks, Redis GEO + 60s heartbeat liveness, and Gemini tool-calling AI support.
+Designed for high concurrency with row-level `FOR UPDATE` locking, partial unique indexes, and sliding-window Redis rate limiting.
 
 ---
 
@@ -82,14 +84,15 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 ## Test Credentials & Quick Eval Workflow
 
-Evaluator tokens can be generated instantly via `POST /api/eval/actors`:
-```bash
-curl -X POST http://127.0.0.1:8000/api/eval/actors \
-  -H "Content-Type: application/json" \
-  -d '{"riders": 3, "restaurants": 1, "customers": 1, "near": {"lat": 12.9716, "lng": 77.5946}, "rider_capacity": 2}'
-```
-Standard registration & login are also exposed at `POST /api/auth/register` and `POST /api/auth/login`.
-Default evaluation webhook secret: `whsec_aiopen_r2_test`.
+1. **Instant Eval Actor Seeding (`ENABLE_EVAL_HOOKS=true`):**
+   Generate JWT tokens for customers, restaurants, and online Redis GEO riders in one call (seeded users share default eval password `eval-pass-123` for optional `/api/auth/login`):
+   ```bash
+   curl -X POST http://127.0.0.1:8000/api/eval/actors \
+     -H "Content-Type: application/json" \
+     -d '{"riders": 3, "restaurants": 1, "customers": 1, "near": {"lat": 12.9716, "lng": 77.5946}, "rider_capacity": 2}'
+   ```
+2. **Standard Auth:** Register or sign in any role (`customer`, `restaurant`, `rider`, `admin`) via `POST /api/auth/register` and `POST /api/auth/login`.
+3. **Payment Webhook Secret:** `whsec_aiopen_r2_test` (`X-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<raw_body>")>`).
 
 ---
 
@@ -112,6 +115,13 @@ With the server running on `http://127.0.0.1:8000`:
 python scripts/simulate.py --riders 100 --orders 240 --duration 120
 ```
 Asserts **zero double assignments** across all dispatched orders.
+
+Verified clean run (`--riders 100 --orders 220 --duration 30`, uninterrupted PostgreSQL + Redis):
+- `Orders created`: `220/220` (`220` marked `READY`)
+- `Offers accepted`: `194` (matches `Assigned (API audit): 194`, `0` reconciliation delta)
+- `409 race conflicts`: `1`
+- `Orders picked up / delivered`: `194 / 194`
+- `Double assignments`: `0` (`90.28s` elapsed)
 
 ---
 

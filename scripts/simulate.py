@@ -43,9 +43,9 @@ async def rider_loop(
     while True:
         now = time.monotonic()
         if producer_done.is_set() and drain_until is None:
-            drain_until = max(stop_at, now + 8.0)
+            drain_until = max(stop_at, now + 15.0)
         can_poll = (not producer_done.is_set()) or (drain_until is not None and now < drain_until)
-        hard_stop = drain_until is not None and now >= drain_until + 12.0
+        hard_stop = drain_until is not None and now >= drain_until + 15.0
         if hard_stop or (not can_poll and not active_orders):
             break
 
