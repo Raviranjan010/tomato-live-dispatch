@@ -497,10 +497,20 @@ async def test_sse_tracking_and_rate_limit_429(client: AsyncClient, monkeypatch:
     """Verify SSE stream emits initial snapshot + Redis Pub/Sub updates and rate limiter enforces 429."""
     actors = await seed_actors(client, riders=1, capacity=2)
     customer = actors["customers"][0]
+    restaurant = actors["restaurants"][0]
     order = await create_paid_ready_order(client, actors, f"sse-{uuid.uuid4().hex}")
 
-    # Test SSE stream receives initial snapshot immediately
+    # Stream SSE while transitioning order to CANCELLED in background so stream receives live Pub/Sub event and closes
+    async def trigger_terminal_update() -> None:
+        await asyncio.sleep(0.2)
+        await client.post(
+            f"/api/orders/{order['id']}/status",
+            headers={"Authorization": f"Bearer {restaurant['token']}"},
+            json={"status": "CANCELLED", "reason": "Test SSE terminal event"},
+        )
+
     events: list[dict] = []
+    trigger_task = asyncio.create_task(trigger_terminal_update())
     async with client.stream(
         "GET",
         f"/api/orders/{order['id']}/track?token={customer['token']}",
@@ -509,13 +519,15 @@ async def test_sse_tracking_and_rate_limit_429(client: AsyncClient, monkeypatch:
         async for line in stream.aiter_lines():
             if line.startswith("data: "):
                 events.append(json.loads(line[6:]))
-                break
+    await trigger_task
 
-    assert len(events) == 1
+    assert len(events) >= 2
     assert events[0]["order_id"] == order["id"]
     assert events[0]["status"] == "READY"
+    assert events[-1]["status"] == "CANCELLED"
 
     # Test sliding-window rate limiter enforces 429 with X-RateLimit headers
+    await get_redis().delete(f"ratelimit:actor:{customer['id']}")
     monkeypatch.setenv("RATE_LIMIT_REQUESTS", "2")
     get_settings.cache_clear()
     try:

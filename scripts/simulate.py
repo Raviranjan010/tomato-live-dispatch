@@ -109,7 +109,7 @@ async def order_producer(
     total_orders: int,
     duration_seconds: float,
     webhook_secret: str,
-    created_order_ids: list[str],
+    created_orders: dict[str, str],
     stats: Counter,
 ) -> None:
     customers = actors["customers"]
@@ -143,7 +143,7 @@ async def order_producer(
 
             order = resp.json()
             oid = order["id"]
-            created_order_ids.append(oid)
+            created_orders[oid] = cust["token"]
             stats["orders_created"] += 1
 
             raw_wh = json.dumps(
@@ -220,7 +220,7 @@ async def run_simulation(
         actors = seed_resp.json()
 
         stats: Counter = Counter()
-        created_order_ids: list[str] = []
+        created_orders: dict[str, str] = {}
         accepted_by_order: dict[str, list[str]] = {}
         accept_lock = asyncio.Lock()
 
@@ -240,7 +240,7 @@ async def run_simulation(
             num_orders,
             duration_seconds,
             webhook_secret,
-            created_order_ids,
+            created_orders,
             stats,
         )
 
@@ -251,12 +251,11 @@ async def run_simulation(
         double_assignments = [oid for oid, riders in accepted_by_order.items() if len(riders) > 1]
         assert not double_assignments, f"Double assignments detected: {double_assignments}"
 
-        admin_token = actors["customers"][0]["token"]
         assigned_count = 0
-        for oid in created_order_ids:
+        for oid, cust_token in created_orders.items():
             res = await client.get(
                 f"/api/orders/{oid}",
-                headers={"Authorization": f"Bearer {admin_token}"},
+                headers={"Authorization": f"Bearer {cust_token}"},
             )
             if res.status_code == 200 and res.json().get("assigned_rider_id"):
                 assigned_count += 1

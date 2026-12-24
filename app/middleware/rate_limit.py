@@ -1,11 +1,9 @@
+import json
 import logging
 import time
 import uuid
 
-from fastapi import Request
-from fastapi.responses import JSONResponse
-from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
-from starlette.responses import Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.auth import extract_actor_key_from_header
 from app.config import get_settings
@@ -14,13 +12,7 @@ from app.redis_client import get_redis
 
 logger = logging.getLogger(__name__)
 
-# Atomic sliding-window counter in Redis ZSET:
-# KEYS[1] = bucket key
-# ARGV[1] = current timestamp in ms
-# ARGV[2] = window start timestamp in ms
-# ARGV[3] = window size in seconds (for EXPIRE)
-# ARGV[4] = max allowed requests
-# ARGV[5] = unique member id
+# Atomic sliding-window counter in Redis ZSET
 _SLIDING_WINDOW_LUA = """
 redis.call('ZREMRANGEBYSCORE', KEYS[1], 0, tonumber(ARGV[2]))
 local count = redis.call('ZCARD', KEYS[1])
@@ -39,21 +31,34 @@ return {1, count + 1, tonumber(ARGV[1]) + (tonumber(ARGV[3]) * 1000)}
 """
 
 
-class SlidingWindowRateLimitMiddleware(BaseHTTPMiddleware):
-    """Redis-backed sliding-window rate limiter emitting X-RateLimit headers."""
+class SlidingWindowRateLimitMiddleware:
+    """Pure ASGI Redis sliding-window rate limiter emitting X-RateLimit headers without buffering SSE."""
 
-    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
-        path = request.url.path
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
         if not path.startswith("/api/"):
-            return await call_next(request)
+            await self.app(scope, receive, send)
+            return
 
         settings = get_settings()
         limit = settings.RATE_LIMIT_REQUESTS
         window_seconds = settings.RATE_LIMIT_WINDOW_SECONDS
 
-        actor_key = extract_actor_key_from_header(request.headers.get("authorization"))
+        raw_headers = dict(scope.get("headers", []))
+        auth_bytes = raw_headers.get(b"authorization")
+        auth_header = auth_bytes.decode("latin-1") if auth_bytes else None
+
+        actor_key = extract_actor_key_from_header(auth_header)
         if actor_key is None:
-            client_ip = request.client.host if request.client else "unknown"
+            client = scope.get("client")
+            client_ip = client[0] if client else "unknown"
             actor_key = f"ip:{client_ip}"
 
         redis_key = f"ratelimit:{actor_key}"
@@ -82,29 +87,39 @@ class SlidingWindowRateLimitMiddleware(BaseHTTPMiddleware):
             reset_epoch = max(int(int(res[2]) / 1000), int(time.time()))
         except Exception as exc:
             logger.warning("Rate limiter Redis check skipped due to error: %s", exc)
-            return await call_next(request)
+            await self.app(scope, receive, send)
+            return
 
         remaining = max(0, limit - current_count)
-        headers = {
-            "X-RateLimit-Limit": str(limit),
-            "X-RateLimit-Remaining": str(remaining),
-            "X-RateLimit-Reset": str(reset_epoch),
-        }
+        rate_headers: list[tuple[bytes, bytes]] = [
+            (b"x-ratelimit-limit", str(limit).encode("ascii")),
+            (b"x-ratelimit-remaining", str(remaining).encode("ascii")),
+            (b"x-ratelimit-reset", str(reset_epoch).encode("ascii")),
+        ]
 
         if not allowed:
             retry_after = max(1, reset_epoch - int(time.time()))
-            headers["Retry-After"] = str(retry_after)
-            return JSONResponse(
-                status_code=429,
-                content=error_payload(
+            body = json.dumps(
+                error_payload(
                     "RATE_LIMIT_EXCEEDED",
                     f"Rate limit of {limit} requests per {window_seconds}s exceeded",
                     {"retry_after_seconds": retry_after},
-                ),
-                headers=headers,
-            )
+                )
+            ).encode("utf-8")
+            resp_headers = rate_headers + [
+                (b"retry-after", str(retry_after).encode("ascii")),
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ]
+            await send({"type": "http.response.start", "status": 429, "headers": resp_headers})
+            await send({"type": "http.response.body", "body": body})
+            return
 
-        response = await call_next(request)
-        for key, value in headers.items():
-            response.headers[key] = value
-        return response
+        async def send_with_rate_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                headers.extend(rate_headers)
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_rate_headers)
