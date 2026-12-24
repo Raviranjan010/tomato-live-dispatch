@@ -67,20 +67,22 @@ Two distinct race conditions can occur during dispatch:
 1. **Order Race:** Two riders attempt to accept different offers for the same order simultaneously.
 2. **Rider Capacity Race:** One rider with `capacity = 1` attempts to accept two different orders simultaneously.
 
-Both are solved inside a **single PostgreSQL transaction** using pessimistic row locking (`SELECT ... FOR UPDATE`):
-1. Lock `dispatch_offers` row -> verify `status == 'PENDING'` and `expires_at > now()`.
-2. Lock `orders` row -> verify `status == 'READY'` and `assigned_rider_id IS NULL`.
-3. Lock `riders` row -> verify `active_orders < capacity`.
-4. Atomically update `offer.status = 'ACCEPTED'`, expire all sibling `PENDING` offers for `order_id`, set `order.assigned_rider_id = rider_id`, and increment `rider.active_orders += 1`.
+Both are solved inside a **single PostgreSQL transaction** using pessimistic row locking (`SELECT ... FOR UPDATE`) in canonical lock order (`Order -> DispatchOffer -> Rider`, identical to cancellation so accept vs cancel cannot deadlock):
+1. Resolve `order_id` from `dispatch_offers` without locking, then lock `orders` row first -> verify `status == 'READY'` and `assigned_rider_id IS NULL`.
+2. Lock `dispatch_offers` row second -> verify `status == 'PENDING'` and `expires_at > now()` (late accept returns `409 Conflict` and never assigns the order).
+3. Lock `riders` row third -> verify `active_orders < capacity`.
+4. Atomically update `offer.status = 'ACCEPTED'`, expire sibling `PENDING` offers for `order_id` (`SKIP LOCKED`), set `order.assigned_rider_id = rider_id`, and increment `rider.active_orders += 1`.
 
 **Defense-in-depth:** Even if application code were bypassed, `uq_dispatch_offers_order_accepted` rejects a second accepted offer for an order, and `ck_riders_active_orders_capacity` rejects `active_orders > capacity`.
 
-### B. Reaper vs. Rider Accept Contention
+### B. Reaper, Cooldowns & Lost-Job Recovery
 The background reaper uses `SELECT ... FOR UPDATE SKIP LOCKED` when scanning expired `PENDING` offers every 2 seconds. If a rider transaction currently holds a lock on an offer row, the reaper skips that row rather than blocking or deadlocking.
+- **Expired Offer Cooldown:** Riders who let an offer expire enter a configurable cooldown (`OFFER_COOLDOWN_SECONDS=30`) rather than a permanent ban; fresh riders are prioritized first, and previously expired riders become eligible again after cooldown so orders never get stuck forever.
+- **Lost Queue Job Recovery:** Every reaper tick also scans `READY` unassigned orders older than 4 seconds with no active `PENDING` offer and re-enqueues them (guarded via Redis `SET NX`), recovering jobs lost if a worker crashed after `BLPOP`.
 
 ### C. Idempotent Order Placement & Payment Webhooks
 - **Orders:** `POST /api/orders` checks `idempotency_key` and handles concurrent insert races via `IntegrityError` recovery on the `UNIQUE(idempotency_key)` constraint, always returning HTTP `200` with the canonical existing order.
-- **Webhooks:** `POST /api/payments/webhook` verifies `X-Signature` over raw request bytes (`<t>.<raw_body>`) using `hmac.compare_digest` and rejects timestamps older than 300s (`401`). Deduplication uses `INSERT INTO webhook_events ... ON CONFLICT (id) DO NOTHING RETURNING id` inside the same transaction as updating `orders.payment_status`.
+- **Webhooks:** `POST /api/payments/webhook` verifies `X-Signature` over raw request bytes (`<t>.<raw_body>`) using `hmac.compare_digest` and rejects timestamps older than 300s (`401`). On `payment.succeeded`, `data.amount` is validated against `order.total` (`400 PAYMENT_AMOUNT_MISMATCH` on underpayment); late `payment.failed` webhooks cannot downgrade an already `PAID` order. Deduplication uses `INSERT INTO webhook_events ... ON CONFLICT (id) DO NOTHING RETURNING id`.
 
 ---
 
@@ -90,9 +92,10 @@ The background reaper uses `SELECT ... FOR UPDATE SKIP LOCKED` when scanning exp
 |---|---|---|
 | **Worker Topology** | Async tasks in FastAPI `lifespan` | Single deployable process with zero extra broker daemons, clean shutdown cancellation, and easy horizontal extraction later (Redis `BLPOP` + PostgreSQL `FOR UPDATE SKIP LOCKED` already support multi-worker consumers). |
 | **Geospatial & Heartbeat** | Redis `GEOSEARCH` + `SETEX 60` | Sub-millisecond radius queries and automatic O(1) TTL expiration without heavy PostGIS extensions or continuous DB `WHERE last_ping_at > ...` table scans. |
-| **Live Tracking Transport** | SSE (`text/event-stream`) + Redis Pub/Sub | Unidirectional server-to-client push fits order tracking natively, works over standard HTTP/1.1 & HTTP/2 proxies without WebSocket upgrade overhead, and cleanly replays an initial DB snapshot before streaming Pub/Sub deltas. |
+| **Live Tracking Transport** | SSE (`text/event-stream`) + Redis Pub/Sub | Unidirectional server-to-client push fits order tracking natively, releases the DB session (`await db.close()`) before streaming so concurrent SSE clients never exhaust the DB pool, routes pre-pickup ETA via `rider -> restaurant -> customer + prep`, and streams unbuffered chunks (`X-Accel-Buffering: no`). |
+| **Location Ping Persistence** | Synchronous DB + Redis update (current) | Every `POST /api/riders/:id/location` currently writes Redis (`GEOADD` + `SET 60s`) AND PostgreSQL (`UPDATE riders`). At 10,000 riders (~2,000 pings/sec), Postgres writes become the scaling bottleneck; the horizontal scaling path is keeping live GPS strictly in Redis and flushing dirty rider positions to Postgres in periodic batches. |
 | **Rate Limiting** | Redis ZSET + atomic Lua script | Exact sliding-window accuracy (no fixed-window boundary bursts) across workers in a single Redis round-trip, failing open only if Redis is unreachable. |
-| **AI Support Grounding** | `google-genai` manual tool loop | Disabling automatic function calling lets async SQLAlchemy/Redis tools execute in the request's event loop, with deterministic tool-grounded fallback when `GEMINI_API_KEY` is unconfigured. |
+| **AI Support Grounding** | `google-genai` manual tool loop | Disabling automatic function calling lets async SQLAlchemy/Redis tools execute in the request's event loop with per-tool actor ownership enforcement, plus a bulk `/api/support/delays` ops endpoint and deterministic fallback when `GEMINI_API_KEY` is unconfigured. |
 
 ---
 

@@ -42,11 +42,12 @@ Required environment variables (`.env.example`):
 | `DATABASE_URL` | `postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/tomato_live` | Async PostgreSQL connection string |
 | `REDIS_URL` | `redis://127.0.0.1:6379/0` | Redis URL for GEO, queue, heartbeat, Pub/Sub, rate limiting |
 | `JWT_SECRET` | `change_me_to_a_strong_random_jwt_secret` | HS256 JWT signing secret |
-| `ENABLE_EVAL_HOOKS` | `true` | Enables `POST /api/eval/actors` |
+| `ENABLE_EVAL_HOOKS` | `true` (defaults `false` in app config) | Enables `POST /api/eval/actors` |
 | `PAYMENT_WEBHOOK_SECRET` | `whsec_aiopen_r2_test` | HMAC-SHA256 webhook signature secret |
 | `GEMINI_API_KEY` | `your_gemini_api_key_here` | Gemini API key for `/api/support/ask` |
 | `DISPATCH_RADIUS_KM` | `5.0` | Redis `GEOSEARCH` radius around restaurant |
 | `OFFER_TIMEOUT_SECONDS` | `30` | Dispatch offer expiration window |
+| `OFFER_COOLDOWN_SECONDS` | `30` | Cooldown before re-offering an expired order to the same rider |
 | `RIDER_OFFLINE_SECONDS` | `60` | Redis `rider:alive:{id}` heartbeat TTL |
 
 ### 4. Run Database Migrations
@@ -91,8 +92,9 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
      -H "Content-Type: application/json" \
      -d '{"riders": 3, "restaurants": 1, "customers": 1, "near": {"lat": 12.9716, "lng": 77.5946}, "rider_capacity": 2}'
    ```
-2. **Standard Auth:** Register or sign in any role (`customer`, `restaurant`, `rider`, `admin`) via `POST /api/auth/register` and `POST /api/auth/login`.
+2. **Standard Auth:** Register (`customer`, `restaurant`, `rider`; public `admin` self-registration is blocked with `403`) or sign in via `POST /api/auth/register` and `POST /api/auth/login`.
 3. **Payment Webhook Secret:** `whsec_aiopen_r2_test` (`X-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<raw_body>")>`).
+4. **Ops Delay Summary:** `GET /api/support/delays` returns bulk delay classifications across active non-terminal orders.
 
 ---
 
@@ -102,12 +104,12 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```bash
 pytest -v
 ```
-Covers:
-- Parallel offer acceptance races (dual riders on one order + capacity=1 rider on two orders)
-- Expired offer 409 rejection and background reaper re-dispatch
+Covers (13 tests):
+- Parallel offer acceptance races (dual riders on one order + capacity=1 rider on two orders) and accept-vs-cancel deadlock safety
+- Expired offer 409 rejection, background reaper re-dispatch, and cooldown re-eligibility
 - Concurrent & sequential idempotent order creation
-- Forged signature, stale timestamp (`> 300s`), and replayed payment webhook rejection
-- Full order lifecycle, rate-limit headers, and grounded AI support
+- Forged signature, stale timestamp (`> 300s`), underpayment (`amount < total`), late `payment.failed` protection, and replayed webhook rejection
+- 60 concurrent live SSE streams without DB pool exhaustion, restaurant-aware pre-pickup ETA, rate-limit 429, admin signup rejection, and AI tool ownership enforcement
 
 ### Run 100-Rider / 240-Order Simulation (2 Minutes)
 With the server running on `http://127.0.0.1:8000`:
