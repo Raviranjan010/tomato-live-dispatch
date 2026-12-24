@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tomato Live — Dispatch &amp; Tracking Console</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <div>
+        <h1>Tomato Live</h1>
+        <p class="subtitle">Real-time Order Dispatch, SSE Tracking &amp; AI Support</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button id="btn-seed" class="btn btn-primary" type="button">1. Seed Eval Actors</button>
+      <button id="btn-place-order" class="btn btn-secondary" type="button" disabled>2. Place Order</button>
+      <button id="btn-pay-order" class="btn btn-amber" type="button" disabled>3. Sign &amp; Pay Webhook</button>
+      <button id="btn-accept-order" class="btn btn-secondary" type="button" disabled>4. Kitchen Accept</button>
+      <button id="btn-ready-order" class="btn btn-emerald" type="button" disabled>5. Mark Ready (Dispatch)</button>
+      <a href="/docs" class="btn btn-ghost" target="_blank" rel="noopener">API Docs</a>
+    </div>
+  </header>
+
+  <section class="status-strip" aria-label="Session context">
+    <div class="meta-pill">
+      <span class="meta-label">Customer</span>
+      <code id="ctx-customer">Not seeded</code>
+    </div>
+    <div class="meta-pill">
+      <span class="meta-label">Restaurant</span>
+      <code id="ctx-restaurant">Not seeded</code>
+    </div>
+    <div class="meta-pill">
+      <span class="meta-label">Active Order</span>
+      <code id="ctx-order">None</code>
+    </div>
+    <div class="meta-pill">
+      <span class="meta-label">SSE Stream</span>
+      <span id="ctx-sse" class="badge badge-muted">Disconnected</span>
+    </div>
+  </section>
+
+  <main class="dashboard-grid">
+    <!-- Panel 1: Live Order Tracker -->
+    <section class="panel" aria-labelledby="tracker-heading">
+      <div class="panel-header">
+        <h2 id="tracker-heading">Live Order Tracker</h2>
+        <div class="inline-controls">
+          <input id="track-order-id" type="text" placeholder="Order UUID" aria-label="Order UUID" />
+          <button id="btn-connect-sse" class="btn btn-emerald btn-sm" type="button">Track SSE</button>
+          <button id="btn-refresh-order" class="btn btn-ghost btn-sm" type="button">Fetch</button>
+        </div>
+      </div>
+
+      <div class="pipeline" id="order-pipeline">
+        <div class="step" data-step="PLACED">PLACED</div>
+        <div class="step" data-step="ACCEPTED">ACCEPTED</div>
+        <div class="step" data-step="READY">READY</div>
+        <div class="step" data-step="PICKED_UP">PICKED_UP</div>
+        <div class="step" data-step="DELIVERED">DELIVERED</div>
+      </div>
+
+      <div class="metrics-row">
+        <div class="metric-card">
+          <span class="metric-label">Order Status</span>
+          <strong id="m-status" class="metric-value">—</strong>
+        </div>
+        <div class="metric-card">
+          <span class="metric-label">Payment</span>
+          <strong id="m-payment" class="metric-value">—</strong>
+        </div>
+        <div class="metric-card">
+          <span class="metric-label">Distance</span>
+          <strong id="m-distance" class="metric-value">—</strong>
+        </div>
+        <div class="metric-card">
+          <span class="metric-label">Haversine ETA</span>
+          <strong id="m-eta" class="metric-value">—</strong>
+        </div>
+      </div>
+
+      <div class="map-box">
+        <div class="map-header">
+          <span>Coordinate Telemetry</span>
+          <span id="m-rider" class="mono-small">Rider: Unassigned</span>
+        </div>
+        <canvas id="radar-canvas" width="520" height="200" aria-label="Live coordinate map"></canvas>
+      </div>
+
+      <div class="log-box">
+        <div class="log-header">
+          <span>SSE Event Feed</span>
+          <button id="btn-clear-sse" class="btn-link" type="button">Clear</button>
+        </div>
+        <pre id="sse-log" class="log-output">Waiting for events...</pre>
+      </div>
+    </section>
+
+    <!-- Panel 2: Rider Simulator -->
+    <section class="panel" aria-labelledby="rider-heading">
+      <div class="panel-header">
+        <h2 id="rider-heading">Rider Simulator</h2>
+        <select id="rider-select" aria-label="Select Rider"></select>
+      </div>
+
+      <div class="form-grid">
+        <label class="field">
+          <span>Latitude</span>
+          <input id="rider-lat" type="number" step="0.0001" value="12.9716" />
+        </label>
+        <label class="field">
+          <span>Longitude</span>
+          <input id="rider-lng" type="number" step="0.0001" value="77.5946" />
+        </label>
+      </div>
+
+      <div class="button-row">
+        <button id="btn-ping-location" class="btn btn-secondary btn-sm" type="button" disabled>Ping Location (60s TTL)</button>
+        <button id="btn-auto-move" class="btn btn-amber btn-sm" type="button" disabled>Start Route Sim</button>
+        <button id="btn-poll-offers" class="btn btn-secondary btn-sm" type="button" disabled>Poll Offers</button>
+      </div>
+
+      <div class="sub-panel">
+        <div class="sub-panel-header">
+          <span>Pending Dispatch Offers</span>
+          <span id="offer-count" class="badge badge-muted">0</span>
+        </div>
+        <div id="offers-list" class="offers-list">
+          <p class="empty-hint">Seed actors and mark an order READY to receive offers.</p>
+        </div>
+      </div>
+
+      <div class="button-row">
+        <button id="btn-pickup" class="btn btn-emerald btn-sm" type="button" disabled>Mark PICKED_UP</button>
+        <button id="btn-deliver" class="btn btn-emerald btn-sm" type="button" disabled>Mark DELIVERED</button>
+        <button id="btn-cancel" class="btn btn-danger btn-sm" type="button" disabled>Cancel Order</button>
+      </div>
+
+      <div class="log-box">
+        <div class="log-header">
+          <span>Webhook Signing Secret (Dev)</span>
+        </div>
+        <input id="webhook-secret" type="text" value="whsec_aiopen_r2_test" aria-label="Webhook secret" />
+      </div>
+    </section>
+
+    <!-- Panel 3: AI Support Chat -->
+    <section class="panel" aria-labelledby="support-heading">
+      <div class="panel-header">
+        <h2 id="support-heading">AI Support Assistant</h2>
+        <span id="support-delay-badge" class="badge badge-muted">IDLE</span>
+      </div>
+
+      <div class="quick-prompts">
+        <button class="chip" type="button" data-q="What is the current status of my order?">Order status?</button>
+        <button class="chip" type="button" data-q="Why is my order delayed?">Why delayed?</button>
+        <button class="chip" type="button" data-q="Where is my assigned rider right now?">Rider location?</button>
+      </div>
+
+      <div id="chat-history" class="chat-history">
+        <div class="chat-msg chat-assistant">
+          Ask about any order. Responses call live PostgreSQL &amp; Redis tools and never invent statuses.
+        </div>
+      </div>
+
+      <form id="support-form" class="chat-form">
+        <input id="support-order-id" type="text" placeholder="Order UUID (auto-filled)" aria-label="Support Order UUID" />
+        <div class="chat-input-row">
+          <input id="support-question" type="text" placeholder="Ask about order status, delay, or rider..." required />
+          <button class="btn btn-primary btn-sm" type="submit">Ask AI</button>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
