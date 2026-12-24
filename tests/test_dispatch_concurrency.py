@@ -6,6 +6,7 @@ import json
 import time
 import uuid
 
+import httpx
 from httpx import AsyncClient
 import pytest
 from sqlalchemy import select
