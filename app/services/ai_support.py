@@ -37,6 +37,19 @@ _SYSTEM_INSTRUCTION = (
 
 _TOOL_DECLARATIONS = [
     types.FunctionDeclaration(
+        name="get_my_recent_orders",
+        description="List recent orders belonging to the currently authenticated user (useful when no order_id was provided).",
+        parameters_json_schema={
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of recent orders to return (default 5)",
+                }
+            },
+        },
+    ),
+    types.FunctionDeclaration(
         name="get_order_status",
         description="Fetch authoritative order status, payment status, timestamps, restaurant, and assigned rider from PostgreSQL.",
         parameters_json_schema={
@@ -91,6 +104,38 @@ def _actor_owns_order(order: Order, actor: ActorContext | None) -> bool:
     if actor.role == UserRole.rider and order.assigned_rider_id == actor.id:
         return True
     return False
+
+
+async def get_my_recent_orders_tool(
+    db: AsyncSession,
+    actor: ActorContext | None = None,
+    limit: int = 5,
+) -> dict[str, Any]:
+    """Tool: fetch recent orders visible to the authenticated actor."""
+    if actor is None:
+        return {"orders": [], "error": "Authentication required"}
+    stmt = select(Order).order_by(Order.created_at.desc()).limit(max(1, min(limit, 10)))
+    if actor.role == UserRole.customer:
+        stmt = stmt.where(Order.customer_id == actor.id)
+    elif actor.role == UserRole.restaurant:
+        stmt = stmt.where(Order.restaurant_id == actor.id)
+    elif actor.role == UserRole.rider:
+        stmt = stmt.where(Order.assigned_rider_id == actor.id)
+
+    orders = (await db.execute(stmt)).scalars().all()
+    return {
+        "orders": [
+            {
+                "order_id": str(o.id),
+                "status": o.status.value,
+                "payment_status": o.payment_status.value,
+                "total": float(round(o.total, 2)),
+                "assigned_rider_id": str(o.assigned_rider_id) if o.assigned_rider_id else None,
+                "created_at": o.created_at.isoformat(),
+            }
+            for o in orders
+        ]
+    }
 
 
 async def get_order_status_tool(
@@ -423,6 +468,8 @@ async def _execute_tool_call(
     args: dict[str, Any],
     actor: ActorContext | None = None,
 ) -> dict[str, Any]:
+    if name == "get_my_recent_orders":
+        return await get_my_recent_orders_tool(db, actor=actor, limit=int(args.get("limit", 5)))
     if name == "get_order_status":
         return await get_order_status_tool(db, str(args.get("order_id", "")), actor=actor)
     if name == "get_rider_location":
@@ -518,13 +565,19 @@ async def ask_support_assistant(
 
     # Grounded tool fallback when GEMINI_API_KEY is unset or unavailable
     if order_id is None:
-        return {
-            "order_id": None,
-            "answer": "Please provide an order_id so I can look up live order status and rider tracking.",
-            "delay_classification": "ORDER_ID_REQUIRED",
-            "tool_calls_executed": tool_calls_executed,
-            "grounded_data": grounded_data,
-        }
+        recent = await get_my_recent_orders_tool(db, actor=actor, limit=1)
+        tool_calls_executed.append("get_my_recent_orders")
+        grounded_data["get_my_recent_orders"] = recent
+        if recent.get("orders"):
+            order_id = uuid.UUID(recent["orders"][0]["order_id"])
+        else:
+            return {
+                "order_id": None,
+                "answer": "No orders found for your account. Provide an order_id to check a specific order.",
+                "delay_classification": "ORDER_ID_REQUIRED",
+                "tool_calls_executed": tool_calls_executed,
+                "grounded_data": grounded_data,
+            }
 
     order_info = await get_order_status_tool(db, str(order_id), actor=actor)
     tool_calls_executed.append("get_order_status")
