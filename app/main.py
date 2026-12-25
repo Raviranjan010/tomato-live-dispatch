@@ -10,7 +10,7 @@ from app.database import dispose_engine, get_engine
 from app.exceptions import register_exception_handlers
 from app.middleware.rate_limit import SlidingWindowRateLimitMiddleware
 from app.redis_client import close_redis, get_redis
-from app.routers import auth, eval as eval_router, health, orders, payments, riders, support
+from app.routers import auth, dispatch, eval as eval_router, health, orders, payments, riders, support
 from app.services.dispatch_worker import DispatchManager
 from app.services.tracking_hub import get_tracking_hub
 
@@ -61,6 +61,7 @@ def create_app() -> FastAPI:
     app.include_router(payments.router)
     app.include_router(riders.router)
     app.include_router(support.router)
+    app.include_router(dispatch.router)
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

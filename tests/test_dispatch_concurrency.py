@@ -1069,3 +1069,89 @@ async def test_startup_admin_seed_idempotent_login_and_delays_access(
         monkeypatch.delenv("ADMIN_EMAIL", raising=False)
         monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
         get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_route_batching_surge_dispatch_and_ai_without_order_id(
+    client: AsyncClient,
+) -> None:
+    """Verify 2-order route batching, surge-expanded radius dispatch, metrics, and AI lookup without order_id."""
+    actors = await seed_actors(client, riders=2, capacity=2)
+    customer = actors["customers"][0]
+    rest = actors["restaurants"][0]
+    r0, r1 = actors["riders"][0], actors["riders"][1]
+
+    # Position r0 close to restaurant, r1 further (1.1 km away)
+    await client.post(
+        f"/api/riders/{r0['id']}/location",
+        headers={"Authorization": f"Bearer {r0['token']}"},
+        json={"lat": rest["lat"], "lng": rest["lng"]},
+    )
+    await client.post(
+        f"/api/riders/{r1['id']}/location",
+        headers={"Authorization": f"Bearer {r1['token']}"},
+        json={"lat": round(rest["lat"] + 0.01, 6), "lng": rest["lng"]},
+    )
+
+    # Order 1 -> goes to nearest r0; r0 accepts (active_orders=1)
+    order1 = await create_paid_ready_order(client, actors, f"batch1-{uuid.uuid4().hex}")
+    o1_offer = None
+    for _ in range(20):
+        poll = await client.get(
+            f"/api/riders/{r0['id']}/offers",
+            headers={"Authorization": f"Bearer {r0['token']}"},
+        )
+        if poll.json()["offers"]:
+            o1_offer = poll.json()["offers"][0]
+            break
+        await asyncio.sleep(0.1)
+    assert o1_offer is not None
+    await client.post(
+        f"/api/riders/{r0['id']}/offers/{o1_offer['offer_id']}/accept",
+        headers={"Authorization": f"Bearer {r0['token']}"},
+    )
+
+    # Order 2 at same restaurant & compatible drop -> batched onto r0 even with r1 slightly moved away
+    await client.post(
+        f"/api/riders/{r0['id']}/location",
+        headers={"Authorization": f"Bearer {r0['token']}"},
+        json={"lat": round(rest["lat"] + 0.008, 6), "lng": rest["lng"]},
+    )
+    order2 = await create_paid_ready_order(client, actors, f"batch2-{uuid.uuid4().hex}")
+    o2_offer = None
+    for _ in range(20):
+        poll = await client.get(
+            f"/api/riders/{r0['id']}/offers",
+            headers={"Authorization": f"Bearer {r0['token']}"},
+        )
+        if poll.json()["offers"]:
+            o2_offer = poll.json()["offers"][0]
+            break
+        await asyncio.sleep(0.1)
+    assert o2_offer is not None, "Expected compatible Order 2 to be batched onto r0"
+    acc2 = await client.post(
+        f"/api/riders/{r0['id']}/offers/{o2_offer['offer_id']}/accept",
+        headers={"Authorization": f"Bearer {r0['token']}"},
+    )
+    assert acc2.status_code == 200
+    assert acc2.json()["active_orders"] == 2
+
+    # Check bonus metrics endpoint reports batched rider and surge zones
+    metrics = await client.get(
+        "/api/dispatch/metrics",
+        headers={"Authorization": f"Bearer {customer['token']}"},
+    )
+    assert metrics.status_code == 200
+    mdata = metrics.json()
+    assert mdata["batched_riders"] >= 1
+    assert isinstance(mdata["surge_zones"], list) and len(mdata["surge_zones"]) >= 1
+
+    # AI support without order_id still resolves customer's recent order
+    sup = await client.post(
+        "/api/support/ask",
+        headers={"Authorization": f"Bearer {customer['token']}"},
+        json={"question": "Where is my order?"},
+    )
+    assert sup.status_code == 200
+    assert sup.json()["order_id"] in (order1["id"], order2["id"])
+    assert "get_my_recent_orders" in sup.json()["tool_calls_executed"]

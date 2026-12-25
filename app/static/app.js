@@ -6,6 +6,10 @@ const state = {
   sseSource: null,
   simTimer: null,
   latestTelemetry: null,
+  map: null,
+  markers: { restaurant: null, customer: null, rider: null },
+  routeLine: null,
+  fittedOrderId: null,
 };
 
 const el = (id) => document.getElementById(id);
@@ -72,64 +76,115 @@ function updatePipeline(status) {
   });
 }
 
-function drawMap(telemetry) {
-  const canvas = el("radar-canvas");
-  const ctx = canvas.getContext("2d");
-  const w = canvas.width;
-  const h = canvas.height;
-  ctx.clearRect(0, 0, w, h);
+function ensureLeafletMap() {
+  if (state.map || typeof L === "undefined") return state.map;
+  const container = el("live-map");
+  if (!container) return null;
 
-  // Subtle grid
-  ctx.strokeStyle = "#1a202c";
-  ctx.lineWidth = 1;
-  for (let x = 40; x < w; x += 40) {
-    ctx.beginPath();
-    ctx.moveTo(x, 0);
-    ctx.lineTo(x, h);
-    ctx.stroke();
-  }
-  for (let y = 40; y < h; y += 40) {
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(w, y);
-    ctx.stroke();
-  }
-
-  const points = [];
-  if (state.restaurant) {
-    points.push({ label: "Kitchen", lat: state.restaurant.lat, lng: state.restaurant.lng, color: "#f59e0b" });
-  }
-  if (telemetry && telemetry.delivery_lat != null) {
-    points.push({ label: "Drop", lat: telemetry.delivery_lat, lng: telemetry.delivery_lng, color: "#3b82f6" });
-  }
-  if (telemetry && telemetry.rider_lat != null) {
-    points.push({ label: "Rider", lat: telemetry.rider_lat, lng: telemetry.rider_lng, color: "#10b981" });
-  }
-  if (points.length === 0) return;
-
-  const lats = points.map((p) => p.lat);
-  const lngs = points.map((p) => p.lng);
-  const minLat = Math.min(...lats) - 0.005;
-  const maxLat = Math.max(...lats) + 0.005;
-  const minLng = Math.min(...lngs) - 0.005;
-  const maxLng = Math.max(...lngs) + 0.005;
-
-  const project = (lat, lng) => {
-    const x = 36 + ((lng - minLng) / Math.max(maxLng - minLng, 0.0001)) * (w - 72);
-    const y = h - 28 - ((lat - minLat) / Math.max(maxLat - minLat, 0.0001)) * (h - 56);
-    return { x, y };
-  };
-
-  points.forEach((p) => {
-    const { x, y } = project(p.lat, p.lng);
-    ctx.fillStyle = p.color;
-    ctx.beginPath();
-    ctx.arc(x, y, 6, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = "#cbd5e1";
-    ctx.font = "11px ui-monospace, monospace";
-    ctx.fillText(p.label, x + 9, y + 4);
+  const map = L.map(container, {
+    center: [12.9716, 77.5946],
+    zoom: 13,
+    zoomControl: true,
+    attributionControl: false,
   });
+
+  L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
+    maxZoom: 19,
+    subdomains: "abcd",
+  }).addTo(map);
+
+  state.map = map;
+  return map;
+}
+
+function makePinIcon(color, title) {
+  return L.divIcon({
+    className: "tl-pin-wrap",
+    html: `<div title="${title}" style="width:14px;height:14px;border-radius:50%;background:${color};border:2px solid #0f1115;"></div>`,
+    iconSize: [14, 14],
+    iconAnchor: [7, 7],
+  });
+}
+
+function drawMap(telemetry) {
+  const map = ensureLeafletMap();
+  if (!map) return;
+
+  const bounds = [];
+
+  if (state.restaurant) {
+    const pos = [state.restaurant.lat, state.restaurant.lng];
+    bounds.push(pos);
+    if (!state.markers.restaurant) {
+      state.markers.restaurant = L.marker(pos, { icon: makePinIcon("#f59e0b", "Restaurant") })
+        .addTo(map)
+        .bindPopup(`Restaurant: ${state.restaurant.name || "Kitchen"}`);
+    } else {
+      state.markers.restaurant.setLatLng(pos);
+    }
+  }
+
+  if (telemetry && telemetry.delivery_lat != null && telemetry.delivery_lng != null) {
+    const pos = [telemetry.delivery_lat, telemetry.delivery_lng];
+    bounds.push(pos);
+    if (!state.markers.customer) {
+      state.markers.customer = L.marker(pos, { icon: makePinIcon("#3b82f6", "Customer Drop") })
+        .addTo(map)
+        .bindPopup("Customer Delivery Point");
+    } else {
+      state.markers.customer.setLatLng(pos);
+    }
+  }
+
+  if (telemetry && telemetry.rider_lat != null && telemetry.rider_lng != null) {
+    const pos = [telemetry.rider_lat, telemetry.rider_lng];
+    bounds.push(pos);
+    const label = `Rider (${telemetry.status || "LIVE"} · ETA ${telemetry.eta_minutes ?? "—"} min)`;
+    if (!state.markers.rider) {
+      state.markers.rider = L.marker(pos, { icon: makePinIcon("#10b981", "Rider") })
+        .addTo(map)
+        .bindPopup(label);
+    } else {
+      state.markers.rider.setLatLng(pos).setPopupContent(label);
+    }
+  } else if (state.markers.rider) {
+    map.removeLayer(state.markers.rider);
+    state.markers.rider = null;
+  }
+
+  const routeCoords = [];
+  if (telemetry && telemetry.rider_lat != null && telemetry.rider_lng != null) {
+    routeCoords.push([telemetry.rider_lat, telemetry.rider_lng]);
+  }
+  if (
+    state.restaurant &&
+    (!telemetry || telemetry.status !== "PICKED_UP") &&
+    (!telemetry || telemetry.status !== "DELIVERED")
+  ) {
+    routeCoords.push([state.restaurant.lat, state.restaurant.lng]);
+  }
+  if (telemetry && telemetry.delivery_lat != null && telemetry.delivery_lng != null) {
+    routeCoords.push([telemetry.delivery_lat, telemetry.delivery_lng]);
+  }
+
+  if (routeCoords.length >= 2) {
+    if (!state.routeLine) {
+      state.routeLine = L.polyline(routeCoords, { color: "#10b981", weight: 2.5, dashArray: "6, 6" }).addTo(map);
+    } else {
+      state.routeLine.setLatLngs(routeCoords);
+    }
+  } else if (state.routeLine) {
+    map.removeLayer(state.routeLine);
+    state.routeLine = null;
+  }
+
+  const orderId = telemetry?.order_id || state.activeOrder?.id;
+  if (bounds.length >= 2 && orderId && state.fittedOrderId !== orderId) {
+    map.fitBounds(bounds, { padding: [28, 28], maxZoom: 15 });
+    state.fittedOrderId = orderId;
+  } else if (bounds.length === 1) {
+    map.setView(bounds[0], 14);
+  }
 }
 
 function applyTelemetry(data) {
@@ -524,3 +579,5 @@ el("support-form").addEventListener("submit", async (e) => {
     appendChatMessage("assistant", `Error: ${err.message}`);
   }
 });
+
+window.addEventListener("DOMContentLoaded", ensureLeafletMap);

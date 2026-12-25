@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+import json
 import logging
 import time
 import uuid
@@ -10,6 +11,7 @@ from app.config import get_settings
 from app.database import get_session_factory
 from app.models import DispatchOffer, OfferStatus, Order, OrderStatus, Restaurant, Rider
 from app.redis_client import get_redis
+from app.services.geo import haversine_km
 from app.services.state_machine import DISPATCH_QUEUE_KEY, DISPATCH_RETRY_ZSET
 
 logger = logging.getLogger(__name__)
@@ -157,42 +159,46 @@ class DispatchManager:
             if restaurant is None:
                 return False
 
-            geo_results = await redis.geosearch(
-                "riders:geo",
-                longitude=restaurant.lng,
-                latitude=restaurant.lat,
-                radius=settings.DISPATCH_RADIUS_KM,
-                unit="km",
-                sort="ASC",
-                withdist=True,
+            # Check READY backlog near restaurant for surge-aware dispatch
+            backlog_res = await db.execute(
+                select(func.count(Order.id)).where(
+                    Order.status == OrderStatus.READY,
+                    Order.assigned_rider_id.is_(None),
+                )
             )
+            ready_backlog = int(backlog_res.scalar() or 0)
 
-            if not geo_results:
-                await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 0.5})
-                return False
+            async def _fetch_alive_candidates(radius_km: float) -> list[tuple[uuid.UUID, float]]:
+                geo_results = await redis.geosearch(
+                    "riders:geo",
+                    longitude=restaurant.lng,
+                    latitude=restaurant.lat,
+                    radius=radius_km,
+                    unit="km",
+                    sort="ASC",
+                    withdist=True,
+                )
+                if not geo_results:
+                    return []
+                parsed: list[tuple[uuid.UUID, float]] = []
+                for entry in geo_results:
+                    if isinstance(entry, (list, tuple)):
+                        m_id, dist_val = entry[0], float(entry[1])
+                    else:
+                        m_id, dist_val = entry, 0.0
+                    try:
+                        parsed.append((uuid.UUID(str(m_id)), dist_val))
+                    except ValueError:
+                        continue
+                if not parsed:
+                    return []
+                pipe = redis.pipeline()
+                for cid, _ in parsed:
+                    pipe.exists(f"rider:alive:{cid}")
+                alive_flags = await pipe.execute()
+                return [(cid, d) for (cid, d), alive in zip(parsed, alive_flags) if alive]
 
-            candidate_ids_ordered: list[uuid.UUID] = []
-            for entry in geo_results:
-                member_id = entry[0] if isinstance(entry, (list, tuple)) else entry
-                try:
-                    candidate_ids_ordered.append(uuid.UUID(str(member_id)))
-                except ValueError:
-                    continue
-
-            if not candidate_ids_ordered:
-                await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 0.5})
-                return False
-
-            # Check Redis heartbeat key rider:alive:{id} in one pipeline
-            pipe = redis.pipeline()
-            for cid in candidate_ids_ordered:
-                pipe.exists(f"rider:alive:{cid}")
-            alive_flags = await pipe.execute()
-
-            alive_ids = [cid for cid, alive in zip(candidate_ids_ordered, alive_flags) if alive]
-            if not alive_ids:
-                await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 0.5})
-                return False
+            alive_pairs = await _fetch_alive_candidates(settings.DISPATCH_RADIUS_KM)
 
             # Exclude riders with active PENDING/REJECTED offers or EXPIRED offers still inside cooldown.
             cooldown_cutoff = now - timedelta(seconds=settings.OFFER_COOLDOWN_SECONDS)
@@ -219,52 +225,118 @@ class DispatchManager:
                     else:
                         cooled_down_riders.add(r_id)
 
-            eligible_ids = [cid for cid in alive_ids if cid not in excluded_riders]
-            if not eligible_ids:
-                await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 0.5})
-                return False
+            async def _score_eligible(
+                pairs: list[tuple[uuid.UUID, float]],
+            ) -> tuple[list[uuid.UUID], int]:
+                eligible_pairs = [(cid, d) for cid, d in pairs if cid not in excluded_riders]
+                if not eligible_pairs:
+                    return [], 0
+                dist_by_id = dict(eligible_pairs)
+                e_ids = [cid for cid, _ in eligible_pairs]
 
-            # Pre-filter candidates by online status and active + pending < capacity
-            riders_res = await db.execute(
-                select(Rider).where(
-                    Rider.id.in_(eligible_ids),
-                    Rider.is_online.is_(True),
-                    Rider.active_orders < Rider.capacity,
+                riders_res = await db.execute(
+                    select(Rider).where(
+                        Rider.id.in_(e_ids),
+                        Rider.is_online.is_(True),
+                        Rider.active_orders < Rider.capacity,
+                    )
                 )
-            )
-            rider_map = {r.id: r for r in riders_res.scalars().all()}
-            if not rider_map:
-                await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 0.5})
-                return False
+                rider_map = {r.id: r for r in riders_res.scalars().all()}
+                if not rider_map:
+                    return [], 0
 
-            pending_counts_res = await db.execute(
-                select(DispatchOffer.rider_id, func.count(DispatchOffer.id))
-                .where(
-                    DispatchOffer.rider_id.in_(list(rider_map.keys())),
-                    DispatchOffer.status == OfferStatus.PENDING,
-                    DispatchOffer.expires_at > now,
+                pending_counts_res = await db.execute(
+                    select(DispatchOffer.rider_id, func.count(DispatchOffer.id))
+                    .where(
+                        DispatchOffer.rider_id.in_(list(rider_map.keys())),
+                        DispatchOffer.status == OfferStatus.PENDING,
+                        DispatchOffer.expires_at > now,
+                    )
+                    .group_by(DispatchOffer.rider_id)
                 )
-                .group_by(DispatchOffer.rider_id)
-            )
-            pending_counts = dict(pending_counts_res.all())
+                pending_counts = dict(pending_counts_res.all())
 
-            # Strictly enforce active_orders + pending_offers < capacity.
-            # Order candidates: fresh riders first, then cooled-down previously expired riders,
-            # preserving nearest distance and preferring least-loaded riders within the same tier.
-            fresh_candidates = []
-            cooldown_candidates = []
-            for cid in eligible_ids:
-                r = rider_map.get(cid)
-                if r is None:
-                    continue
-                if r.active_orders + pending_counts.get(r.id, 0) >= r.capacity:
-                    continue
-                if r.id in cooled_down_riders:
-                    cooldown_candidates.append(r.id)
-                else:
-                    fresh_candidates.append(r.id)
+                # Route batching lookup: riders with 1 active order from same restaurant
+                # and compatible drop direction (<= 2.5 km between delivery points)
+                busy_ids = [rid for rid, r in rider_map.items() if r.active_orders >= 1]
+                batch_compatible_ids: set[uuid.UUID] = set()
+                if busy_ids:
+                    active_orders_res = await db.execute(
+                        select(Order).where(
+                            Order.assigned_rider_id.in_(busy_ids),
+                            Order.status.in_([OrderStatus.READY, OrderStatus.PICKED_UP]),
+                        )
+                    )
+                    for act in active_orders_res.scalars().all():
+                        if act.restaurant_id != order.restaurant_id:
+                            continue
+                        drop_gap = haversine_km(
+                            act.delivery_lat,
+                            act.delivery_lng,
+                            order.delivery_lat,
+                            order.delivery_lng,
+                        )
+                        if drop_gap <= 2.5 and act.assigned_rider_id is not None:
+                            batch_compatible_ids.add(act.assigned_rider_id)
 
-            ordered_candidates = fresh_candidates + cooldown_candidates
+                fresh_scored: list[tuple[float, uuid.UUID]] = []
+                cooldown_scored: list[tuple[float, uuid.UUID]] = []
+                free_slots = 0
+                for cid in e_ids:
+                    r = rider_map.get(cid)
+                    if r is None:
+                        continue
+                    rem_slots = r.capacity - (r.active_orders + pending_counts.get(r.id, 0))
+                    if rem_slots <= 0:
+                        continue
+                    free_slots += rem_slots
+                    base_dist = dist_by_id.get(cid, 0.0)
+                    # Batching priority boost: save a trip when rider already serves this route
+                    eff_dist = base_dist - 1.5 if r.id in batch_compatible_ids else base_dist
+                    if r.id in cooled_down_riders:
+                        cooldown_scored.append((eff_dist, r.id))
+                    else:
+                        fresh_scored.append((eff_dist, r.id))
+
+                fresh_scored.sort(key=lambda item: item[0])
+                cooldown_scored.sort(key=lambda item: item[0])
+                return [cid for _, cid in fresh_scored] + [cid for _, cid in cooldown_scored], free_slots
+
+            ordered_candidates, free_slots = await _score_eligible(alive_pairs)
+
+            # Compute zone surge multiplier and expand radius up to 1.5x during high backlog
+            surge_multiplier = 1.0
+            if free_slots == 0 or ready_backlog > max(free_slots, 1) * 0.7:
+                surge_multiplier = 1.5
+            elif ready_backlog > max(free_slots, 1) * 0.4:
+                surge_multiplier = 1.25
+
+            if not ordered_candidates and surge_multiplier > 1.0:
+                expanded_pairs = await _fetch_alive_candidates(
+                    settings.DISPATCH_RADIUS_KM * surge_multiplier
+                )
+                ordered_candidates, free_slots = await _score_eligible(expanded_pairs)
+
+            zone_key = f"dispatch:surge:{round(restaurant.lat, 2)}:{round(restaurant.lng, 2)}"
+            try:
+                await redis.set(
+                    zone_key,
+                    json.dumps(
+                        {
+                            "surge_multiplier": surge_multiplier,
+                            "ready_backlog": ready_backlog,
+                            "available_slots": free_slots,
+                            "effective_radius_km": round(
+                                settings.DISPATCH_RADIUS_KM * surge_multiplier, 2
+                            ),
+                            "updated_at": now.isoformat(),
+                        }
+                    ),
+                    ex=60,
+                )
+            except Exception:
+                pass
+
             if not ordered_candidates:
                 await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 0.5})
                 return False

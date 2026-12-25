@@ -350,12 +350,61 @@ select:focus {
   color: var(--muted);
 }
 
-#radar-canvas {
+#live-map {
   width: 100%;
-  height: 170px;
+  height: 240px;
   border-radius: 6px;
   background: #0c0e12;
   border: 1px solid #1e232e;
+  z-index: 1;
+}
+
+.map-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.map-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.dot-amber {
+  background: var(--amber);
+}
+
+.dot-blue {
+  background: var(--primary);
+}
+
+.dot-emerald {
+  background: var(--emerald);
+}
+
+@media (max-width: 640px) {
+  .pipeline {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .topbar {
+    padding: 12px 14px;
+  }
+  .dashboard-grid {
+    padding: 12px 14px 20px;
+  }
+  #live-map {
+    height: 210px;
+  }
 }
 
 .log-output {
