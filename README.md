@@ -1,136 +1,93 @@
-# Tomato Live — Order Dispatch & Live Tracking Backend
+# Tomato Live
 
-Tomato Live is a single-deployable FastAPI backend for real-time food delivery dispatch, atomic PostgreSQL rider offer acceptance, and Redis Pub/Sub SSE tracking.
-It enforces role-checked order state machines, raw-body HMAC-SHA256 payment webhooks, Redis GEO + 60s heartbeat liveness, and Gemini tool-calling AI support.
-Designed for high concurrency with row-level `FOR UPDATE` locking, partial unique indexes, and sliding-window Redis rate limiting.
+Asynchronous order dispatch, atomic rider assignment, and real-time SSE tracking backend built with FastAPI, PostgreSQL, Redis, and Gemini tool-calling.
 
----
-
-## Tech Stack
-
-- **API & Runtime:** Python 3.11+, FastAPI, Pydantic v2, Uvicorn
-- **Database:** PostgreSQL 18, SQLAlchemy 2.0 async (`asyncpg`), Alembic migrations
-- **Real-time & Queue:** Redis (`redis-py` async) for `GEOADD`/`GEOSEARCH`, 60s `SETEX` heartbeat liveness, `dispatch:queue` list + delayed retry ZSET, Pub/Sub (`order:track:{id}`), and sliding-window rate limiting
-- **AI Support:** Google Gemini (`google-genai`) tool-calling with `get_order_status`, `get_rider_location`, and `classify_delay_reason`
-- **Background Workers:** Async dispatch worker + 2s offer timeout reaper running inside FastAPI `lifespan`
+- **Live Deployment:** https://tomato-live-backend-1szx.onrender.com/
+- **OpenAPI Docs:** https://tomato-live-backend-1szx.onrender.com/docs
+- **Repository:** https://github.com/Raviranjan010/tomato-live-dispatch
 
 ---
 
-## Setup & Installation
+## Architecture & Guarantees
 
-### 1. Prerequisites
-- Python 3.11+
-- PostgreSQL 15+ running on `127.0.0.1:5432`
-- Redis 7+ running on `127.0.0.1:6379`
+- **Order API & State Machine:** Enforces `PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED` (with role-scoped cancellation). Orders require an `Idempotency-Key` header (`201` on create, `200` on replay) and cannot be `ACCEPTED` until `payment_status == 'PAID'`.
+- **Signed Payment Webhooks:** `POST /api/payments/webhook` verifies HMAC-SHA256 signatures over `"<t>.<raw_body>"` with `hmac.compare_digest`, rejects timestamps outside a 300s window (`401`), enforces `data.amount >= order.total`, blocks `payment.failed` from downgrading `PAID` orders, and deduplicates events in `webhook_events`.
+- **Concurrent Dispatch Engine:** Four background workers (`DispatchManager`) consume `dispatch:queue` in FastAPI `lifespan`, query `GEOSEARCH riders:geo` sorted by distance, verify live `rider:alive:{id}` 60s Redis heartbeats, strictly enforce `active_orders + pending_offers < capacity` under `FOR UPDATE SKIP LOCKED`, and issue 30s `PENDING` offers. A 2s reaper expires missed offers (with a 30s cooldown so orders never deadlock on unresponsive riders) and recovers orphaned `READY` orders.
+- **Atomic Acceptance:** `POST /api/riders/:id/offers/:offerId/accept` locks `orders -> dispatch_offers -> riders` in canonical order (`FOR UPDATE`), backed by `uq_dispatch_offers_order_accepted` (partial unique index) and `ck_riders_active_orders_capacity` (`CHECK (active_orders >= 0 AND active_orders <= capacity)`).
+- **Live SSE Tracking:** `GET /api/orders/:id/track` releases its DB session before streaming and subscribes through a single shared Redis `PSUBSCRIBE order:track:*` fan-out hub (`TrackingHub`), streaming rider coordinates, status changes, and restaurant-aware Haversine ETA (`rider -> restaurant -> customer + prep` before `PICKED_UP`; `rider -> customer` after).
+- **Grounded AI Support & Ops:** `POST /api/support/ask` runs a `google-genai` tool-calling loop (`get_my_recent_orders`, `get_order_status`, `get_rider_location`, `classify_delay_reason`) with per-tool ownership checks; `GET /api/support/delays` summarizes delay reasons across active orders.
 
-### 2. Install Dependencies
+### Bonus Features Implemented
+1. **2-Order Route Batching:** Riders with `1` active order (`capacity >= 2`) from the same restaurant whose drop-off is within `2.5 km` receive a `-1.5 km` effective distance priority boost so compatible orders batch onto one route without violating capacity.
+2. **Surge-Aware Assignment:** `DispatchManager` tracks zone `READY` backlog vs. available rider capacity in Redis (`dispatch:surge:*`) and expands the search radius up to `1.5x` (`7.5 km`) during demand spikes.
+3. **Sliding-Window Rate Limiting:** Pure ASGI Redis ZSET middleware (`X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`) that does not buffer SSE streams.
+4. **Live Dispatch Console (`GET /`):** Responsive dark-mode Leaflet dashboard showing restaurant, customer, moving rider, route line, status pipeline, Rider Simulator, and AI Support chat.
+
+---
+
+## API Reference
+
+| Method & Path | Purpose |
+|---|---|
+| `GET /health` | PostgreSQL and Redis readiness probe |
+| `GET /docs` | Interactive OpenAPI / Swagger UI |
+| `GET /` | Live Leaflet tracking & simulator dashboard |
+| `POST /api/auth/register`, `/login` | Actor registration (`customer`, `restaurant`, `rider`; `admin` rejected) and JWT login |
+| `POST /api/eval/actors` | Evaluation actor seeder (gated by `ENABLE_EVAL_HOOKS=true`) |
+| `POST /api/orders` | Idempotent order placement (`Idempotency-Key` header required) |
+| `GET /api/orders/:id` | Fetch order details |
+| `POST /api/orders/:id/status` | Role-checked order status transitions |
+| `GET /api/orders/:id/track` | Server-Sent Events (SSE) stream via `order:track:{id}` |
+| `POST /api/payments/webhook` | HMAC-SHA256 payment webhook processor |
+| `POST /api/riders/:id/location` | Update Redis GEO, refresh 60s heartbeat, and publish tracking updates |
+| `GET /api/riders/:id/offers` | List non-expired `PENDING` dispatch offers |
+| `POST /api/riders/:id/offers/:offerId/accept` | Atomically accept an offer inside one PostgreSQL transaction |
+| `GET /api/dispatch/metrics` | Active backlog, batched rider count, and surge zone state |
+| `POST /api/support/ask` | Gemini tool-calling order support assistant |
+| `GET /api/support/delays` | Bulk delay classification summary across active orders |
+
+---
+
+## Local Setup
+
 ```bash
 python -m venv .venv
-source .venv/bin/activate  # On Windows: .venv\Scripts\activate
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-```
-
-### 3. Configure Environment
-```bash
 cp .env.example .env
-```
-
-Required environment variables (`.env.example`):
-
-| Variable | Default / Example | Purpose |
-|---|---|---|
-| `DATABASE_URL` | `postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/tomato_live` | Async PostgreSQL connection string |
-| `REDIS_URL` | `redis://127.0.0.1:6379/0` | Redis URL for GEO, queue, heartbeat, Pub/Sub, rate limiting |
-| `JWT_SECRET` | `change_me_to_a_strong_random_jwt_secret` | HS256 JWT signing secret |
-| `ENABLE_EVAL_HOOKS` | `true` (defaults `false` in app config) | Enables `POST /api/eval/actors` |
-| `PAYMENT_WEBHOOK_SECRET` | `whsec_aiopen_r2_test` | HMAC-SHA256 webhook signature secret |
-| `GEMINI_API_KEY` | `your_gemini_api_key_here` | Gemini API key for `/api/support/ask` |
-| `DISPATCH_RADIUS_KM` | `5.0` | Redis `GEOSEARCH` radius around restaurant |
-| `OFFER_TIMEOUT_SECONDS` | `30` | Dispatch offer expiration window |
-| `OFFER_COOLDOWN_SECONDS` | `30` | Cooldown before re-offering an expired order to the same rider |
-| `RIDER_OFFLINE_SECONDS` | `60` | Redis `rider:alive:{id}` heartbeat TTL |
-
-### 4. Run Database Migrations
-```bash
 alembic upgrade head
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
-### 5. Start the Server
-```bash
-uvicorn app.main:app --host 0.0.0.0 --port 8000
-```
-- **Live Dark-Theme Dashboard:** http://127.0.0.1:8000/
-- **OpenAPI / Swagger Docs:** http://127.0.0.1:8000/docs
+### Environment Variables
+
+| Variable | Description |
+|---|---|
+| `DATABASE_URL` | PostgreSQL URL (`postgres://` and `postgresql://` auto-convert to `postgresql+asyncpg://`) |
+| `REDIS_URL` | Redis / Render Key Value connection URL |
+| `JWT_SECRET` | HS256 JWT signing secret (ephemeral per-process fallback if unset) |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | Idempotent startup-seeded admin credentials |
+| `ENABLE_EVAL_HOOKS` | Set `true` to enable `POST /api/eval/actors` (`false` by default) |
+| `PAYMENT_WEBHOOK_SECRET` | `whsec_aiopen_r2_test` for evaluation webhook signing |
+| `GEMINI_API_KEY` | Google AI Studio key for `/api/support/ask` |
+| `DISPATCH_RADIUS_KM` | Base `GEOSEARCH` radius (`5.0`) |
+| `OFFER_TIMEOUT_SECONDS` | Offer expiration window (`30`) |
+| `OFFER_COOLDOWN_SECONDS` | Cooldown before re-offering an expired order to the same rider (`30`) |
+| `RIDER_OFFLINE_SECONDS` | Redis heartbeat TTL (`60`) |
 
 ---
 
-## Feature Checklist
+## Verification
 
-- [x] Consistent JSON error envelope `{"error": {"code", "message", "details"}}` across HTTP, validation, and domain errors
-- [x] `POST /api/eval/actors` actor seeder (gated by `ENABLE_EVAL_HOOKS=true`), seeds DB + Redis GEO + 60s alive keys
-- [x] `POST /api/orders` with concurrency-safe `Idempotency-Key` header (returns HTTP `200` on replay, `201` on create)
-- [x] `POST /api/payments/webhook` with raw-body `X-Signature` HMAC-SHA256 verification (`hmac.compare_digest`), 300s timestamp window, and `webhook_events` idempotency
-- [x] `POST /api/orders/:id/status` role-checked state machine (`PLACED -> ACCEPTED (PAID only) -> READY -> PICKED_UP -> DELIVERED`, plus role-scoped `CANCELLED`)
-- [x] `POST /api/riders/:id/location` updating PostgreSQL + Redis `GEOADD riders:geo` + `SETEX rider:alive:{id} 60 "1"` + Pub/Sub updates
-- [x] `GET /api/riders/:id/offers` returning non-expired `PENDING` offers
-- [x] `POST /api/riders/:id/offers/:offerId/accept` with `FOR UPDATE` locks on `dispatch_offers -> orders -> riders`, partial unique index, and `CHECK (active_orders >= 0 AND active_orders <= capacity)`
-- [x] `GET /api/orders/:id` order inspection endpoint
-- [x] `GET /api/orders/:id/track` SSE stream via Redis Pub/Sub `order:track:{id}` with Haversine ETA in minutes
-- [x] `POST /api/support/ask` Gemini tool-calling grounded in `get_order_status`, `get_rider_location`, and `classify_delay_reason`
-- [x] Lifespan background async dispatch worker + 2s offer timeout reaper
-- [x] Redis sliding-window rate limiting middleware emitting `X-RateLimit-*` headers
-- [x] Dark-themed responsive dashboard at `GET /` (Live Order Tracker, Rider Simulator, AI Support Chat)
+### Integration & Concurrency Tests (`pytest -v`)
+**15 passed in 38.64s** against PostgreSQL 18.1 and Redis:
+- Parallel and sequential `Idempotency-Key` order creation
+- Forged signature, >300s timestamp replay, underpayment (`amount < total`), and late `payment.failed` rejection
+- Dual-rider parallel offer acceptance race (`200` / `409`), `capacity=1` strict pending + accept race, and 15 parallel accept-vs-cancel races (`0` deadlocks)
+- Expired offer `409` rejection, reaper re-dispatch, and cooldown re-eligibility
+- 60 concurrent live TCP SSE streams on a 15-connection DB pool without pool exhaustion
+- Restaurant-aware pre-pickup vs. post-pickup ETA, 2-order route batching, surge zone metrics, admin self-registration `403`, startup admin seeding + `/api/support/delays`, and AI tool ownership enforcement
 
----
-
-## Test Credentials & Quick Eval Workflow
-
-1. **Instant Eval Actor Seeding (`ENABLE_EVAL_HOOKS=true`):**
-   Generate JWT tokens for customers, restaurants, and online Redis GEO riders in one call (seeded users share default eval password `eval-pass-123` for optional `/api/auth/login`):
-   ```bash
-   curl -X POST http://127.0.0.1:8000/api/eval/actors \
-     -H "Content-Type: application/json" \
-     -d '{"riders": 3, "restaurants": 1, "customers": 1, "near": {"lat": 12.9716, "lng": 77.5946}, "rider_capacity": 2}'
-   ```
-2. **Standard Auth:** Register (`customer`, `restaurant`, `rider`; public `admin` self-registration is blocked with `403`) or sign in via `POST /api/auth/register` and `POST /api/auth/login`.
-3. **Payment Webhook Secret:** `whsec_aiopen_r2_test` (`X-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<raw_body>")>`).
-4. **Ops Delay Summary:** `GET /api/support/delays` returns bulk delay classifications across active non-terminal orders.
-
----
-
-## Testing & Load Simulation
-
-### Run Concurrency & Integration Tests
-```bash
-pytest -v
-```
-Covers (13 tests):
-- Parallel offer acceptance races (dual riders on one order + capacity=1 rider on two orders) and accept-vs-cancel deadlock safety
-- Expired offer 409 rejection, background reaper re-dispatch, and cooldown re-eligibility
-- Concurrent & sequential idempotent order creation
-- Forged signature, stale timestamp (`> 300s`), underpayment (`amount < total`), late `payment.failed` protection, and replayed webhook rejection
-- 60 concurrent live SSE streams without DB pool exhaustion, restaurant-aware pre-pickup ETA, rate-limit 429, admin signup rejection, and AI tool ownership enforcement
-
-### Run 100-Rider / 240-Order Simulation (2 Minutes)
-With the server running on `http://127.0.0.1:8000`:
-```bash
-python scripts/simulate.py --riders 100 --orders 240 --duration 120
-```
-Asserts **zero double assignments** across all dispatched orders.
-
-Verified clean run (`--riders 100 --orders 220 --duration 30`, uninterrupted PostgreSQL + Redis):
-- `Orders created`: `220/220` (`220` marked `READY`)
-- `Offers accepted`: `194` (matches `Assigned (API audit): 194`, `0` reconciliation delta)
-- `409 race conflicts`: `1`
-- `Orders picked up / delivered`: `194 / 194`
-- `Double assignments`: `0` (`90.28s` elapsed)
-
----
-
-## AI Usage Log
-
-| Phase | Usage | Verification Performed |
-|---|---|---|
-| Schema & Migrations | Generated SQLAlchemy 2.0 async models and Alembic migration `0001_initial_schema.py` including `CHECK` constraints and partial unique index | Executed `alembic upgrade head` against PostgreSQL 18.1 |
-| Concurrency & State Machine | Designed `FOR UPDATE` lock ordering (`dispatch_offer -> order -> rider`), Redis sliding-window Lua script, and lifespan dispatch worker/reaper | Verified via `pytest` parallel `asyncio.gather` race tests and `scripts/simulate.py` |
-| AI Support & UI | Built `google-genai` multi-turn tool loop and `#0f1115` vanilla HTML/CSS/JS dashboard | Tested grounded responses and SSE live stream updates end-to-end |
+### 100-Rider / 300-Order Load Simulation (`scripts/simulate.py --sse-streams 60`)
+- **All riders accepting:** `300/300` delivered, `0` double assignments, `0` over capacity, `0` HTTP `500`s, `60/60` SSE streams (`413` frames), `READY->assigned p50=2.62s / p95=3.84s`.
+- **10% ignoring + 10% late accepting:** `300/300` delivered, `312` ignored offers rotated cleanly, `9/9` late accepts rejected `409`, `0` double assignments, `0` over capacity, `0` HTTP `500`s, `60/60` SSE streams (`416` frames), `READY->assigned p50=3.78s / p95=32.66s`.
