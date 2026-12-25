@@ -77,10 +77,45 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 
 ---
 
+## Test Logins & Eval Credentials
+
+1. **Automated Eval Seeder (`POST /api/eval/actors`, `ENABLE_EVAL_HOOKS=true`):**
+   ```bash
+   curl -X POST https://tomato-live-backend-1szx.onrender.com/api/eval/actors \
+     -H "Content-Type: application/json" \
+     -d '{"riders": 3, "restaurants": 1, "customers": 1, "near": {"lat": 12.9716, "lng": 77.5946}, "rider_capacity": 2}'
+   ```
+   Returns ready-to-use JWT Bearer tokens for riders, restaurants, and customers. Seeded eval accounts also share the default login password `eval-pass-123` for `POST /api/auth/login`.
+2. **Standard Auth:** Register `customer`, `restaurant`, or `rider` accounts at `POST /api/auth/register` and sign in at `POST /api/auth/login` (`role="admin"` self-registration returns `403`).
+3. **Seeded Admin Login:** Configured via `ADMIN_EMAIL` and `ADMIN_PASSWORD` environment variables on startup (`GET /api/support/delays`).
+4. **Payment Webhook Secret:** `whsec_aiopen_r2_test` (`X-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<raw_body>")>`).
+
+---
+
+## Feature Status
+
+| Requirement | Status | Implementation & Verification |
+|---|---|---|
+| M1 Auth, roles & error envelope | Done | JWT roles (`customer`, `restaurant`, `rider`, `admin`), startup admin seed, global `{"error": ...}` handler |
+| M2 Order state machine & idempotency | Done | `PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED`, cancellations, `Idempotency-Key` (`201`/`200`) |
+| M3 Rider locations & offline TTL | Done | Redis `GEOADD`/`GEOSEARCH` + `SETEX 60` (`rider:alive:{id}`) + lock-free DB update |
+| M4 Concurrent dispatch & reaper | Done | 4 async workers, 0.5s retry flusher, 2s reaper, 30s timeout/cooldown, `FOR UPDATE` + DB constraints |
+| M5 Live SSE tracking & ETA | Done | Shared `TrackingHub` Redis `PSUBSCRIBE`, DB closed pre-stream, restaurant-aware Haversine ETA |
+| M6 Signed payment webhooks | Done | Raw-body HMAC-SHA256, 300s replay window, `data.amount >= total`, `PAID` downgrade guard, `webhook_events` |
+| M7 AI support & ops delay summary | Done | `google-genai` tool loop (`get_order_status`, `get_rider_location`, `classify_delay_reason`, `get_my_recent_orders`) + `GET /api/support/delays` |
+| G1 Concurrency integration tests | Done | `15/15` passing in `tests/test_dispatch_concurrency.py` |
+| G2 Load simulator (`100` riders, `300` orders) | Done | `scripts/simulate.py` verified (`0` double assignments, `0` over capacity, `0` HTTP `500`s) |
+| Bonus: 2-order route batching | Done | Same-restaurant + `<= 2.5 km` drop affinity boost without exceeding `capacity` |
+| Bonus: Surge-aware assignment | Done | Redis zone backlog vs. slots expands search radius up to `1.5x` (`GET /api/dispatch/metrics`) |
+| Bonus: Sliding-window rate limiting | Done | Pure ASGI Redis ZSET Lua middleware with `X-RateLimit-*` headers |
+| Bonus: Interactive Leaflet console | Done | Mobile-friendly dark dashboard at `GET /` with live Leaflet markers and SSE telemetry |
+
+---
+
 ## Verification
 
 ### Integration & Concurrency Tests (`pytest -v`)
-**15 passed in 38.64s** against PostgreSQL 18.1 and Redis:
+**15 passed in 38.21s** against PostgreSQL 18.1 and Redis:
 - Parallel and sequential `Idempotency-Key` order creation
 - Forged signature, >300s timestamp replay, underpayment (`amount < total`), and late `payment.failed` rejection
 - Dual-rider parallel offer acceptance race (`200` / `409`), `capacity=1` strict pending + accept race, and 15 parallel accept-vs-cancel races (`0` deadlocks)
@@ -91,3 +126,13 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 ### 100-Rider / 300-Order Load Simulation (`scripts/simulate.py --sse-streams 60`)
 - **All riders accepting:** `300/300` delivered, `0` double assignments, `0` over capacity, `0` HTTP `500`s, `60/60` SSE streams (`413` frames), `READY->assigned p50=2.62s / p95=3.84s`.
 - **10% ignoring + 10% late accepting:** `300/300` delivered, `312` ignored offers rotated cleanly, `9/9` late accepts rejected `409`, `0` double assignments, `0` over capacity, `0` HTTP `500`s, `60/60` SSE streams (`416` frames), `READY->assigned p50=3.78s / p95=32.66s`.
+
+---
+
+## AI Usage Log
+
+| Area | AI Assistance | Manual Verification & Adjustments |
+|---|---|---|
+| Schema & Migrations | Drafted SQLAlchemy 2.0 async models and initial Alembic migration | Ran `alembic upgrade head` on PostgreSQL 18.1 and inspected `\d` for partial unique index and `CHECK` constraint |
+| Concurrency & Dispatch | Designed `FOR UPDATE` locking, Redis ZSET rate-limit Lua script, and `TrackingHub` fan-out | Caught and fixed AB-BA accept/cancel deadlock (`Order -> DispatchOffer -> Rider`), SSE DB pool leak (`await db.close()`), and worker pending-capacity piling via `pytest` and 300-order simulations |
+| AI Support & Leaflet UI | Scaffolded `google-genai` tool declarations and vanilla Leaflet tracking console | Added per-tool ownership checks, `get_my_recent_orders`, and verified live SSE frames and tool execution end-to-end |

@@ -43,7 +43,35 @@
 
 ---
 
-## 2. Walkthrough Questions
+## 2. Data Model
+
+Seven PostgreSQL tables enforce relational and concurrency invariants at the storage layer ([`app/models.py`](app/models.py), [`alembic/versions/0001_initial_schema.py`](alembic/versions/0001_initial_schema.py)):
+
+| Table | Key Columns | Constraints & Indexes |
+|---|---|---|
+| `users` | `id` (UUID PK), `role` (`customer`, `restaurant`, `rider`, `admin`), `email`, `password_hash`, `name` | `UNIQUE(email)` |
+| `riders` | `id` (UUID PK/FK `users`), `capacity`, `active_orders`, `is_online`, `last_ping_at`, `lat`, `lng` | `CHECK (active_orders >= 0 AND active_orders <= capacity)` |
+| `restaurants` | `id` (UUID PK/FK `users`), `name`, `lat`, `lng` | FK `users.id` |
+| `orders` | `id`, `customer_id`, `restaurant_id`, `assigned_rider_id`, `status`, `payment_status`, `total` (`NUMERIC(10,2)`), `delivery_lat/lng`, `idempotency_key`, timestamps | `UNIQUE(idempotency_key)` |
+| `dispatch_offers` | `id`, `order_id`, `rider_id`, `status` (`PENDING`, `ACCEPTED`, `REJECTED`, `EXPIRED`), `expires_at`, `created_at` | Partial unique index `uq_dispatch_offers_order_accepted` on `(order_id) WHERE status = 'ACCEPTED'` |
+| `webhook_events` | `id` (VARCHAR PK), `event_type`, `payload` (JSONB), `processed_at` | Primary key deduplicates replayed webhooks |
+| `order_events` | `id`, `order_id`, `from_status`, `to_status`, `actor_id`, `reason`, `created_at` | Immutable state transition audit log |
+
+---
+
+## 3. Architectural Trade-offs
+
+| Decision | Choice Made | Trade-off & Rationale |
+|---|---|---|
+| **Worker Topology** | Async worker pool in FastAPI `lifespan` | Single deployable with no external broker daemons; `BLPOP` + `FOR UPDATE SKIP LOCKED` already allows splitting out dedicated worker processes later. |
+| **Geospatial & Liveness** | Redis `GEOSEARCH` + 60s `SETEX` TTL | Sub-millisecond radius queries and automatic offline expiry without PostGIS overhead or full-table `last_ping_at` scans. |
+| **Realtime Transport** | SSE (`text/event-stream`) + 1 shared `TrackingHub` | Fits unidirectional tracking natively over standard HTTP proxies without WebSocket upgrade complexity, and caps Redis Pub/Sub at 1 connection per process. |
+| **Rate Limiting** | Pure ASGI Redis ZSET Lua middleware | Exact sliding-window enforcement across requests without buffering SSE streaming responses. |
+| **AI Support** | Manual `google-genai` tool loop | Executes async SQLAlchemy/Redis tools in the request loop with per-tool ownership checks and deterministic fallback when `GEMINI_API_KEY` is absent. |
+
+---
+
+## 4. Walkthrough Questions
 
 ### How Double Assignment Is Prevented
 1. **Strict Dispatch Invariant:** Before creating a `PENDING` offer, the worker locks the `orders` row (`FOR UPDATE SKIP LOCKED`), selects eligible alive riders, locks the candidate `riders` row (`FOR UPDATE SKIP LOCKED`), and verifies `rider.active_orders + live_pending_offers < rider.capacity`. If no rider has room, the order is re-queued to `dispatch:retry` rather than over-allocating.
@@ -61,7 +89,7 @@
 
 ---
 
-## 3. SSE & Proxy Connection Efficiency
+## 5. SSE & Proxy Connection Efficiency
 
 - **Zero DB Connections Held by SSE:** `track_order_sse` loads the initial order, rider, and restaurant snapshot, explicitly closes the SQLAlchemy session (`await db.close()`), and only then enters the streaming generator.
 - **Single Shared Redis Subscriber:** `TrackingHub` holds one `PSUBSCRIBE order:track:*` connection per worker process and fans messages out to per-client `asyncio.Queue`s. Opening 60+ simultaneous SSE streams consumes zero extra PostgreSQL or Redis connections.
