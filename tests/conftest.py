@@ -14,6 +14,7 @@ os.environ.setdefault("ENABLE_EVAL_HOOKS", "true")
 os.environ.setdefault("PAYMENT_WEBHOOK_SECRET", "whsec_aiopen_r2_test")
 os.environ.setdefault("RATE_LIMIT_REQUESTS", "5000")
 
+from app.auth import clear_actor_cache
 from app.config import get_settings
 from app.database import Base, dispose_engine, get_engine, get_session_factory
 from app.main import create_app
@@ -50,7 +51,9 @@ async def clean_state() -> AsyncGenerator[None, None]:
 
     redis = get_redis()
     await redis.flushdb()
+    clear_actor_cache()
     yield
+    clear_actor_cache()
     await redis.flushdb()
     await close_redis()
 

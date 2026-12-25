@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import logging
+import time
 import uuid
 
 import bcrypt
@@ -69,6 +70,16 @@ class ActorContext:
     email: str
 
 
+_ACTOR_CACHE_TTL_SECONDS = 30.0
+_ACTOR_CACHE_MAX_SIZE = 5000
+_ACTOR_CACHE: dict[uuid.UUID, tuple[float, ActorContext]] = {}
+
+
+def clear_actor_cache() -> None:
+    """Clear the in-process actor verification cache (used in test teardown)."""
+    _ACTOR_CACHE.clear()
+
+
 async def get_current_actor(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
@@ -87,12 +98,23 @@ async def get_current_actor(
     except (KeyError, ValueError) as exc:
         raise AppException(401, "INVALID_TOKEN", "Malformed token claims") from exc
 
+    now_mono = time.monotonic()
+    cached = _ACTOR_CACHE.get(user_id)
+    if cached is not None and (now_mono - cached[0]) < _ACTOR_CACHE_TTL_SECONDS:
+        actor = cached[1]
+        request.state.actor_id = str(actor.id)
+        return actor
+
     result = await db.execute(select(User.id, User.role, User.email).where(User.id == user_id))
     row = result.first()
     if row is None:
+        _ACTOR_CACHE.pop(user_id, None)
         raise AppException(401, "UNAUTHORIZED", "Authenticated user no longer exists")
 
     actor = ActorContext(id=row.id, role=row.role, email=row.email)
+    if len(_ACTOR_CACHE) >= _ACTOR_CACHE_MAX_SIZE:
+        _ACTOR_CACHE.clear()
+    _ACTOR_CACHE[user_id] = (now_mono, actor)
     request.state.actor_id = str(actor.id)
     return actor
 

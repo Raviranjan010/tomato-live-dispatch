@@ -42,16 +42,22 @@ async def update_rider_location(
     _assert_rider_access(rider_id, actor)
     settings = get_settings()
 
-    res = await db.execute(select(Rider).where(Rider.id == rider_id).with_for_update())
+    now = datetime.now(timezone.utc)
+    res = await db.execute(
+        update(Rider)
+        .where(Rider.id == rider_id)
+        .values(
+            lat=body.lat,
+            lng=body.lng,
+            last_ping_at=now,
+            is_online=True,
+        )
+        .returning(Rider)
+    )
     rider = res.scalar_one_or_none()
     if rider is None:
+        await db.rollback()
         raise AppException(404, "RIDER_NOT_FOUND", f"Rider {rider_id} not found")
-
-    now = datetime.now(timezone.utc)
-    rider.lat = body.lat
-    rider.lng = body.lng
-    rider.last_ping_at = now
-    rider.is_online = True
 
     active_orders_res = await db.execute(
         select(Order).where(
