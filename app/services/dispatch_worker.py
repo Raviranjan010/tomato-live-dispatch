@@ -10,7 +10,7 @@ from sqlalchemy import func, select, update
 
 from app.config import get_settings
 from app.database import get_session_factory
-from app.models import DispatchOffer, OfferStatus, Order, OrderStatus, Restaurant, Rider
+from app.models import DispatchOffer, OfferStatus, Order, OrderEvent, OrderStatus, Restaurant, Rider
 from app.redis_client import close_blocking_redis, get_blocking_redis, get_redis
 from app.services.geo import haversine_km
 from app.services.state_machine import (
@@ -49,6 +49,8 @@ class DispatchManager:
         self._last_error: str | None = None
         self._ready_backlog: int = 0
         self._backlog_checked_at: float = 0.0
+        self._last_escalation_sweep_mono: float = 0.0
+        self._escalated_events: int = 0
 
     def health_snapshot(self) -> dict:
         """Return health status and runtime counters for dispatch, reaper, and retry tasks."""
@@ -65,6 +67,7 @@ class DispatchManager:
             "offers_created": self._offers_created,
             "offers_expired": self._offers_expired,
             "retries_flushed": self._retries_flushed,
+            "escalated_events": self._escalated_events,
             "worker_errors": self._worker_errors,
             "last_error": self._last_error,
         }
@@ -237,14 +240,14 @@ class DispatchManager:
                 raise
 
     @staticmethod
-    def _retry_delay_for_order(order: Order, now: datetime, contended: bool = False) -> float | None:
-        """Compute bounded backoff delay for retrying unassigned orders (None stops retries)."""
+    def _retry_delay_for_order(order: Order, now: datetime, contended: bool = False) -> float:
+        """Compute bounded exponential backoff (escalating to 300s slow-recovery past 30m; never silently dropped)."""
         if contended:
             return 0.5
         ref_time = order.ready_at or order.updated_at
         age_s = max(0.0, (now - ref_time).total_seconds())
         if age_s >= 1800:
-            return None
+            return 300.0
         if age_s < 20:
             return 1.5
         if age_s < 90:
@@ -253,10 +256,40 @@ class DispatchManager:
             return 15.0
         return 60.0
 
-    async def _schedule_retry(self, redis, order: Order, now: datetime, contended: bool = False) -> None:
+    async def _schedule_retry(
+        self,
+        db,
+        redis,
+        order: Order,
+        now: datetime,
+        contended: bool = False,
+    ) -> None:
         delay_s = self._retry_delay_for_order(order, now, contended=contended)
-        if delay_s is None:
-            return
+        if not contended:
+            ref_time = order.ready_at or order.updated_at
+            if (now - ref_time).total_seconds() >= 1800:
+                existing_esc = await db.execute(
+                    select(OrderEvent.id).where(
+                        OrderEvent.order_id == order.id,
+                        OrderEvent.reason == "DISPATCH_ESCALATED_NO_RIDER",
+                    ).limit(1)
+                )
+                if existing_esc.scalar_one_or_none() is None:
+                    db.add(
+                        OrderEvent(
+                            order_id=order.id,
+                            from_status=order.status.value,
+                            to_status=order.status.value,
+                            actor_id=None,
+                            reason="DISPATCH_ESCALATED_NO_RIDER",
+                        )
+                    )
+                    await db.commit()
+                    self._escalated_events += 1
+                    logger.warning(
+                        "DISPATCH_ESCALATION: Order %s unassigned after 30m in READY; retaining 300s slow-recovery sweep",
+                        order.id,
+                    )
         await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + delay_s})
         self._retry_wakeup.set()
 
@@ -515,7 +548,7 @@ class DispatchManager:
                 pass
 
             if not ordered_candidates:
-                await self._schedule_retry(redis, order, now, contended=False)
+                await self._schedule_retry(db, redis, order, now, contended=False)
                 return False
 
             # Lock the chosen rider row atomically so parallel dispatch workers never exceed
@@ -544,7 +577,7 @@ class DispatchManager:
                     break
 
             if chosen_rider is None:
-                await self._schedule_retry(redis, order, now, contended=True)
+                await self._schedule_retry(db, redis, order, now, contended=True)
                 return False
 
             offer = DispatchOffer(
@@ -593,9 +626,15 @@ class DispatchManager:
                 )
                 requeue_order_ids = {str(oid) for oid in ready_orders_res.scalars().all()}
 
-            # Lost queue job recovery: scan recent READY orders (< 120m) without an active PENDING offer
+            # Lost queue job recovery: fast scan (< 120m), plus 300s slow escalation recovery (< 48h)
             lost_cutoff = now - timedelta(seconds=4)
-            stale_cutoff = now - timedelta(minutes=120)
+            now_mono = time.monotonic()
+            run_escalation_sweep = (now_mono - self._last_escalation_sweep_mono) >= 300.0
+            if run_escalation_sweep:
+                stale_cutoff = now - timedelta(hours=48)
+                self._last_escalation_sweep_mono = now_mono
+            else:
+                stale_cutoff = now - timedelta(minutes=120)
             active_pending_subq = (
                 select(DispatchOffer.order_id)
                 .where(

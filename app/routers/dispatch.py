@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import json
 
 from fastapi import APIRouter, Depends
@@ -24,6 +25,19 @@ async def dispatch_metrics(
                 select(func.count(Order.id)).where(
                     Order.status == OrderStatus.READY,
                     Order.assigned_rider_id.is_(None),
+                )
+            )
+        ).scalar()
+        or 0
+    )
+    escalated_cutoff = datetime.now(timezone.utc) - timedelta(minutes=30)
+    escalated_unassigned = int(
+        (
+            await db.execute(
+                select(func.count(Order.id)).where(
+                    Order.status == OrderStatus.READY,
+                    Order.assigned_rider_id.is_(None),
+                    func.coalesce(Order.ready_at, Order.updated_at) <= escalated_cutoff,
                 )
             )
         ).scalar()
@@ -62,6 +76,7 @@ async def dispatch_metrics(
 
     return {
         "ready_unassigned": ready_unassigned,
+        "escalated_unassigned": escalated_unassigned,
         "pending_offers": pending_offers,
         "batched_riders": batched_riders,
         "surge_zones": surge_zones,

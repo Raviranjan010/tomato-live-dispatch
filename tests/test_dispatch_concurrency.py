@@ -1464,3 +1464,74 @@ async def test_ai_prompt_injection_and_unauthorized_order_query(client: AsyncCli
     assert str(body.get("order_id")) != order_a_id
     assert "499" not in body.get("answer", "")
     assert "Eval Kitchen" not in json.dumps(body.get("grounded_data", {}))
+
+
+@pytest.mark.asyncio
+async def test_surge_radius_expansion_beyond_5km_and_retry_escalation(
+    client: AsyncClient,
+) -> None:
+    """Verify surge expands search radius >5km (to 7.5km) and retry-exhausted READY orders escalate cleanly."""
+    from app.models import OrderEvent
+    from app.services.state_machine import DISPATCH_RETRY_ZSET
+
+    # Seed 1 restaurant + 1 customer + 1 rider, move rider 6.1km away (>5.0km base, <7.5km surge)
+    actors = await seed_actors(client, riders=1, capacity=2)
+    rest = actors["restaurants"][0]
+    far_rider = actors["riders"][0]
+
+    # 0.055 deg lat ~ 6.11 km from restaurant
+    far_lat = round(rest["lat"] + 0.055, 6)
+    await client.post(
+        f"/api/riders/{far_rider['id']}/location",
+        headers={"Authorization": f"Bearer {far_rider['token']}"},
+        json={"lat": far_lat, "lng": rest["lng"]},
+    )
+
+    order1 = await create_paid_ready_order(client, actors, f"surge6km-{uuid.uuid4().hex}")
+    got_far_offer = False
+    for _ in range(25):
+        p = await client.get(
+            f"/api/riders/{far_rider['id']}/offers",
+            headers={"Authorization": f"Bearer {far_rider['token']}"},
+        )
+        if any(it["order_id"] == order1["id"] for it in p.json()["offers"]):
+            got_far_offer = True
+            break
+        await asyncio.sleep(0.15)
+    assert got_far_offer, "Surge 1.5x radius (7.5 km) failed to dispatch to rider 6.1 km away"
+
+    m = (await client.get("/api/dispatch/metrics", headers={"Authorization": f"Bearer {actors['customers'][0]['token']}"})).json()
+    assert any(z["effective_radius_km"] == 7.5 and z["surge_multiplier"] == 1.5 for z in m["surge_zones"])
+
+    # Create a second READY order with 0 online riders and backdate ready_at >30m -> triggers escalation & 300s fallback
+    redis = get_redis()
+    await redis.delete(f"rider:alive:{far_rider['id']}")
+    order2 = await create_paid_ready_order(client, actors, f"esc-{uuid.uuid4().hex}")
+
+    factory = get_session_factory()
+    async with factory() as db:
+        ord2 = (await db.execute(select(Order).where(Order.id == uuid.UUID(order2["id"])))).scalar_one()
+        ord2.ready_at = datetime.now(timezone.utc) - timedelta(minutes=35)
+        await db.commit()
+
+    # Wait briefly for worker/reaper cycle to escalate order2
+    escalated = False
+    for _ in range(25):
+        score = await redis.zscore(DISPATCH_RETRY_ZSET, order2["id"])
+        async with factory() as db:
+            ev = (
+                await db.execute(
+                    select(OrderEvent).where(
+                        OrderEvent.order_id == uuid.UUID(order2["id"]),
+                        OrderEvent.reason == "DISPATCH_ESCALATED_NO_RIDER",
+                    )
+                )
+            ).scalar_one_or_none()
+        if ev is not None and score is not None:
+            escalated = True
+            break
+        await asyncio.sleep(0.2)
+    assert escalated, "Order >30m unassigned must log DISPATCH_ESCALATED_NO_RIDER and stay scheduled (300s fallback)"
+
+    m2 = (await client.get("/api/dispatch/metrics", headers={"Authorization": f"Bearer {actors['customers'][0]['token']}"})).json()
+    assert m2["escalated_unassigned"] >= 1

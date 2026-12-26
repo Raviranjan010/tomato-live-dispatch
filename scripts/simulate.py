@@ -144,6 +144,9 @@ async def rider_loop(
                     )
                     if poll.status_code == 200:
                         for offer in poll.json().get("offers", []):
+                            if offer["order_id"] not in created_orders:
+                                stats["foreign_offers_skipped"] += 1
+                                continue
                             if mode == "late" and len(held_late_offers) < 2:
                                 already = any(
                                     o["offer_id"] == offer["offer_id"]
@@ -191,7 +194,10 @@ async def rider_loop(
                         headers=headers,
                     )
                     if poll.status_code == 200 and poll.json().get("offers"):
-                        stats["offers_ignored"] += len(poll.json()["offers"])
+                        own_ignored = [
+                            o for o in poll.json()["offers"] if o["order_id"] in created_orders
+                        ]
+                        stats["offers_ignored"] += len(own_ignored)
 
             # 4. Advance assigned orders through PICKED_UP -> DELIVERED
             remaining = []
@@ -251,121 +257,125 @@ async def order_producer(
     ready_at_ts: dict[str, float],
     latencies_ms: list[float],
     stats: Counter,
-) -> None:
+) -> float:
     customers = actors["customers"]
     restaurants = actors["restaurants"]
-    interval = max(0.02, (duration_seconds * 0.55) / max(total_orders, 1))
-    sem = asyncio.Semaphore(20)
+    interval = duration_seconds / max(total_orders, 1)
 
     async def place_and_ready(idx: int) -> None:
-        async with sem:
-            cust = customers[idx % len(customers)]
-            rest = restaurants[idx % len(restaurants)]
-            c_headers = {
-                "Authorization": f"Bearer {cust['token']}",
-                "Idempotency-Key": f"sim-{idx}-{uuid.uuid4().hex[:8]}",
-            }
-            r_headers = {"Authorization": f"Bearer {rest['token']}"}
-            order_total = round(random.uniform(149.0, 899.0), 2)
+        cust = customers[idx % len(customers)]
+        rest = restaurants[idx % len(restaurants)]
+        c_headers = {
+            "Authorization": f"Bearer {cust['token']}",
+            "Idempotency-Key": f"sim-{idx}-{uuid.uuid4().hex[:8]}",
+        }
+        r_headers = {"Authorization": f"Bearer {rest['token']}"}
+        order_total = round(random.uniform(149.0, 899.0), 2)
 
-            try:
-                resp = await timed_request(
-                    client,
-                    "POST",
-                    "/api/orders",
-                    latencies_ms,
-                    stats,
-                    headers=c_headers,
-                    json={
-                        "restaurant_id": rest["id"],
-                        "total": order_total,
-                        "delivery_lat": round(rest["lat"] + random.uniform(-0.015, 0.015), 6),
-                        "delivery_lng": round(rest["lng"] + random.uniform(-0.015, 0.015), 6),
-                    },
-                )
-            except httpx.TransportError:
-                resp = await timed_request(
-                    client,
-                    "POST",
-                    "/api/orders",
-                    latencies_ms,
-                    stats,
-                    headers=c_headers,
-                    json={
-                        "restaurant_id": rest["id"],
-                        "total": order_total,
-                        "delivery_lat": round(rest["lat"] + random.uniform(-0.015, 0.015), 6),
-                        "delivery_lng": round(rest["lng"] + random.uniform(-0.015, 0.015), 6),
-                    },
-                )
-            if resp.status_code not in (200, 201):
-                stats["order_create_failures"] += 1
+        try:
+            resp = await timed_request(
+                client,
+                "POST",
+                "/api/orders",
+                latencies_ms,
+                stats,
+                headers=c_headers,
+                json={
+                    "restaurant_id": rest["id"],
+                    "total": order_total,
+                    "delivery_lat": round(rest["lat"] + random.uniform(-0.015, 0.015), 6),
+                    "delivery_lng": round(rest["lng"] + random.uniform(-0.015, 0.015), 6),
+                },
+            )
+        except httpx.TransportError:
+            resp = await timed_request(
+                client,
+                "POST",
+                "/api/orders",
+                latencies_ms,
+                stats,
+                headers=c_headers,
+                json={
+                    "restaurant_id": rest["id"],
+                    "total": order_total,
+                    "delivery_lat": round(rest["lat"] + random.uniform(-0.015, 0.015), 6),
+                    "delivery_lng": round(rest["lng"] + random.uniform(-0.015, 0.015), 6),
+                },
+            )
+        if resp.status_code not in (200, 201):
+            stats["order_create_failures"] += 1
+            return
+
+        order = resp.json()
+        oid = order["id"]
+        created_orders[oid] = cust["token"]
+        stats["orders_created"] += 1
+
+        raw_wh = json.dumps(
+            {
+                "id": f"evt_sim_{oid}",
+                "type": "payment.succeeded",
+                "data": {"order_id": oid, "amount": order_total},
+            }
+        ).encode("utf-8")
+        try:
+            wh = await timed_request(
+                client,
+                "POST",
+                "/api/payments/webhook",
+                latencies_ms,
+                stats,
+                content=raw_wh,
+                headers={
+                    "X-Signature": sign_webhook(raw_wh, webhook_secret),
+                    "Content-Type": "application/json",
+                },
+            )
+            if wh.status_code != 200:
+                stats["webhook_failures"] += 1
                 return
 
-            order = resp.json()
-            oid = order["id"]
-            created_orders[oid] = cust["token"]
-            stats["orders_created"] += 1
+            acc = await timed_request(
+                client,
+                "POST",
+                f"/api/orders/{oid}/status",
+                latencies_ms,
+                stats,
+                headers=r_headers,
+                json={"status": "ACCEPTED"},
+            )
+            if acc.status_code != 200:
+                stats["accept_failures"] += 1
+                return
 
-            raw_wh = json.dumps(
-                {
-                    "id": f"evt_sim_{oid}",
-                    "type": "payment.succeeded",
-                    "data": {"order_id": oid, "amount": order_total},
-                }
-            ).encode("utf-8")
-            try:
-                wh = await timed_request(
-                    client,
-                    "POST",
-                    "/api/payments/webhook",
-                    latencies_ms,
-                    stats,
-                    content=raw_wh,
-                    headers={
-                        "X-Signature": sign_webhook(raw_wh, webhook_secret),
-                        "Content-Type": "application/json",
-                    },
-                )
-                if wh.status_code != 200:
-                    stats["webhook_failures"] += 1
-                    return
+            ready = await timed_request(
+                client,
+                "POST",
+                f"/api/orders/{oid}/status",
+                latencies_ms,
+                stats,
+                headers=r_headers,
+                json={"status": "READY"},
+            )
+            if ready.status_code == 200:
+                ready_at_ts[oid] = time.monotonic()
+                stats["orders_ready"] += 1
+            else:
+                stats["ready_failures"] += 1
+        except httpx.TransportError:
+            stats["transport_errors"] += 1
 
-                acc = await timed_request(
-                    client,
-                    "POST",
-                    f"/api/orders/{oid}/status",
-                    latencies_ms,
-                    stats,
-                    headers=r_headers,
-                    json={"status": "ACCEPTED"},
-                )
-                if acc.status_code != 200:
-                    stats["accept_failures"] += 1
-                    return
-
-                ready = await timed_request(
-                    client,
-                    "POST",
-                    f"/api/orders/{oid}/status",
-                    latencies_ms,
-                    stats,
-                    headers=r_headers,
-                    json={"status": "READY"},
-                )
-                if ready.status_code == 200:
-                    ready_at_ts[oid] = time.monotonic()
-                    stats["orders_ready"] += 1
-                else:
-                    stats["ready_failures"] += 1
-            except httpx.TransportError:
-                stats["transport_errors"] += 1
-
+    schedule_start = time.monotonic()
     tasks = []
     for i in range(total_orders):
+        target_ts = schedule_start + (i * interval)
+        delay = target_ts - time.monotonic()
+        if delay > 0:
+            await asyncio.sleep(delay)
         tasks.append(asyncio.create_task(place_and_ready(i)))
-        await asyncio.sleep(interval)
+    arrival_elapsed = round(time.monotonic() - schedule_start, 2)
     await asyncio.gather(*tasks)
+    return arrival_elapsed
 
 
 async def sse_watcher_task(
@@ -426,11 +436,13 @@ async def run_simulation(
     ignore_pct: float,
     late_pct: float,
     drain_seconds: float,
+    near_lat: float,
+    near_lng: float,
 ) -> None:
     limits = httpx.Limits(
-        max_connections=250,
-        max_keepalive_connections=40,
-        keepalive_expiry=2.0,
+        max_connections=350,
+        max_keepalive_connections=60,
+        keepalive_expiry=5.0,
     )
     async with httpx.AsyncClient(
         base_url=base_url, timeout=30.0, limits=limits, trust_env=False
@@ -451,7 +463,7 @@ async def run_simulation(
                 "riders": num_riders,
                 "restaurants": 5,
                 "customers": 40,
-                "near": {"lat": 12.9716, "lng": 77.5946},
+                "near": {"lat": near_lat, "lng": near_lng},
                 "rider_capacity": 2,
             },
         )
@@ -508,7 +520,7 @@ async def run_simulation(
         ]
 
         workload_start_ts = time.monotonic()
-        await order_producer(
+        arrival_elapsed = await order_producer(
             client,
             actors,
             num_orders,
@@ -521,6 +533,7 @@ async def run_simulation(
         )
         producer_done.set()
         workload_elapsed = round(time.monotonic() - workload_start_ts, 2)
+        arrival_rate = round(num_orders / max(arrival_elapsed, 0.01), 2)
         drain_start_ts = time.monotonic()
         drain_deadline_box[0] = max(
             start_ts + duration_seconds,
@@ -567,8 +580,8 @@ async def run_simulation(
 
         print("\n=== Tomato Live Simulation Summary ===")
         print(
-            f"Timing windows            : total={elapsed}s (workload={workload_elapsed}s, "
-            f"drain={drain_elapsed}s, audit={audit_elapsed}s)"
+            f"Timing windows            : total={elapsed}s (arrival={arrival_elapsed}s @ {arrival_rate}/s, "
+            f"workload={workload_elapsed}s, drain={drain_elapsed}s, audit={audit_elapsed}s)"
         )
         print(f"Throughput (workload)     : {throughput} orders/s")
         print(f"Riders spawned            : {num_riders} (normal={normal_count}, ignore={ignore_count}, late={late_count})")
@@ -647,6 +660,18 @@ def main() -> None:
         help="Optional number of concurrent SSE streams to hold open during simulation",
     )
     parser.add_argument(
+        "--near-lat",
+        type=float,
+        default=12.9716,
+        help="Seed latitude for test actors (default 12.9716)",
+    )
+    parser.add_argument(
+        "--near-lng",
+        type=float,
+        default=77.5946,
+        help="Seed longitude for test actors (default 77.5946)",
+    )
+    parser.add_argument(
         "--webhook-secret",
         default=os.getenv("PAYMENT_WEBHOOK_SECRET", "whsec_aiopen_r2_test"),
         help="Payment webhook HMAC secret",
@@ -665,6 +690,8 @@ def main() -> None:
             ignore_pct=args.ignore_pct,
             late_pct=args.late_pct,
             drain_seconds=args.drain_seconds,
+            near_lat=args.near_lat,
+            near_lng=args.near_lng,
         )
     )
 
