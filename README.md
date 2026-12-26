@@ -12,7 +12,7 @@ Asynchronous order dispatch, atomic rider assignment, and real-time SSE tracking
 
 - **Order API & State Machine:** Enforces `PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED` (with role-scoped cancellation). Orders require an `Idempotency-Key` header (`201` on create, `200` on replay) and cannot be `ACCEPTED` until `payment_status == 'PAID'`.
 - **Signed Payment Webhooks:** `POST /api/payments/webhook` verifies HMAC-SHA256 signatures over `"<t>.<raw_body>"` with `hmac.compare_digest`, rejects timestamps outside a 300s window (`401`), enforces `data.amount >= order.total`, blocks `payment.failed` from downgrading `PAID` orders, and deduplicates events in `webhook_events`.
-- **Concurrent Dispatch Engine:** Four background workers (`DispatchManager`) consume `dispatch:queue` in FastAPI `lifespan`, query `GEOSEARCH riders:geo` sorted by distance, verify live `rider:alive:{id}` 60s Redis heartbeats, strictly enforce `active_orders + pending_offers < capacity` under `FOR UPDATE SKIP LOCKED`, and issue 30s `PENDING` offers. A 2s reaper expires missed offers (with a 30s cooldown so orders never deadlock on unresponsive riders) and recovers orphaned `READY` orders.
+- **Concurrent Dispatch Engine:** Four background workers (`DispatchManager`) consume `dispatch:queue` in FastAPI `lifespan`, query `GEOSEARCH riders:geo` sorted by distance, verify live `rider:alive:{id}` 60s Redis heartbeats, strictly enforce `active_orders + pending_offers < capacity` under `FOR UPDATE SKIP LOCKED`, and issue 30s `PENDING` offers. A deduplicated queue set + adaptive-backoff retry ZSET prevents queue flooding, while a 2s reaper expires missed offers (with a 30s cooldown so orders never deadlock on unresponsive riders) and recovers orphaned `READY` orders.
 - **Atomic Acceptance:** `POST /api/riders/:id/offers/:offerId/accept` locks `orders -> dispatch_offers -> riders` in canonical order (`FOR UPDATE`), backed by `uq_dispatch_offers_order_accepted` (partial unique index) and `ck_riders_active_orders_capacity` (`CHECK (active_orders >= 0 AND active_orders <= capacity)`).
 - **Live SSE Tracking:** `GET /api/orders/:id/track` releases its DB session before streaming and subscribes through a single shared Redis `PSUBSCRIBE order:track:*` fan-out hub (`TrackingHub`), streaming rider coordinates, status changes, and restaurant-aware Haversine ETA (`rider -> restaurant -> customer + prep` before `PICKED_UP`; `rider -> customer` after).
 - **Grounded AI Support & Ops:** `POST /api/support/ask` runs a `google-genai` tool-calling loop (`get_my_recent_orders`, `get_order_status`, `get_rider_location`, `classify_delay_reason`) with per-tool ownership checks; `GET /api/support/delays` summarizes delay reasons across active orders.
@@ -99,7 +99,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 | M1 Auth, roles & error envelope | Done | JWT roles (`customer`, `restaurant`, `rider`, `admin`), startup admin seed, global `{"error": ...}` handler |
 | M2 Order state machine & idempotency | Done | `PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED`, cancellations, `Idempotency-Key` (`201`/`200`) |
 | M3 Rider locations & offline TTL | Done | Redis `GEOADD`/`GEOSEARCH` + `SETEX 60` (`rider:alive:{id}`) + lock-free DB update |
-| M4 Concurrent dispatch & reaper | Done | 4 async workers, 0.5s retry flusher, 2s reaper, 30s timeout/cooldown, `FOR UPDATE` + DB constraints |
+| M4 Concurrent dispatch & reaper | Done | 4 async workers, deduplicated queue + adaptive-backoff retry flusher, 2s reaper, 30s timeout/cooldown, `FOR UPDATE` + DB constraints |
 | M5 Live SSE tracking & ETA | Done | Shared `TrackingHub` Redis `PSUBSCRIBE`, DB closed pre-stream, restaurant-aware Haversine ETA |
 | M6 Signed payment webhooks | Done | Raw-body HMAC-SHA256, 300s replay window, `data.amount >= total`, `PAID` downgrade guard, `webhook_events` |
 | M7 AI support & ops delay summary | Done | `google-genai` tool loop (`get_order_status`, `get_rider_location`, `classify_delay_reason`, `get_my_recent_orders`) + `GET /api/support/delays` |
@@ -115,7 +115,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 ## Verification
 
 ### Integration & Concurrency Tests (`pytest -v`)
-**15 passed in 38.21s** against PostgreSQL 18.1 and Redis:
+**15 passed in 37.13s** against PostgreSQL 18.1 and Redis:
 - Parallel and sequential `Idempotency-Key` order creation
 - Forged signature, >300s timestamp replay, underpayment (`amount < total`), and late `payment.failed` rejection
 - Dual-rider parallel offer acceptance race (`200` / `409`), `capacity=1` strict pending + accept race, and 15 parallel accept-vs-cancel races (`0` deadlocks)

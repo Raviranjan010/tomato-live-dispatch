@@ -24,7 +24,7 @@
 |   /api/support/ask|delays Gemini tool-calling (per-tool ownership checks)     |
 |                                                                               |
 |  FastAPI Lifespan Tasks:                                                      |
-|   DispatchManager: 4 workers (BLPOP dispatch:queue) + 0.5s retry flusher      |
+|   DispatchManager: 4 workers (BLPOP dispatch:queue) + adaptive retry flusher  |
 |                    + 2s reaper (SKIP LOCKED expiry & lost-job recovery)       |
 |   TrackingHub:     1 shared Redis PSUBSCRIBE order:track:* -> asyncio.Queues  |
 +---------------------+-----------------------------------+---------------------+
