@@ -18,7 +18,11 @@ from app.schemas import (
     RiderOfferItem,
     RiderOffersResponse,
 )
-from app.services.state_machine import enqueue_dispatch_orders, publish_order_tracking_event
+from app.services.state_machine import (
+    enqueue_dispatch_orders,
+    get_cached_restaurant,
+    publish_order_tracking_event,
+)
 
 router = APIRouter(prefix="/api/riders", tags=["riders"])
 
@@ -59,24 +63,29 @@ async def update_rider_location(
         await db.rollback()
         raise AppException(404, "RIDER_NOT_FOUND", f"Rider {rider_id} not found")
 
-    active_orders_res = await db.execute(
-        select(Order).where(
-            Order.assigned_rider_id == rider_id,
-            Order.status.in_([OrderStatus.ACCEPTED, OrderStatus.READY, OrderStatus.PICKED_UP]),
-        )
-    )
-    active_orders = active_orders_res.scalars().all()
-    rest_ids = {o.restaurant_id for o in active_orders}
+    active_orders: list[Order] = []
     restaurants_by_id: dict[uuid.UUID, Restaurant] = {}
-    if rest_ids:
-        rest_res = await db.execute(select(Restaurant).where(Restaurant.id.in_(list(rest_ids))))
-        restaurants_by_id = {r.id: r for r in rest_res.scalars().all()}
+    if rider.active_orders > 0:
+        active_orders_res = await db.execute(
+            select(Order).where(
+                Order.assigned_rider_id == rider_id,
+                Order.status.in_([OrderStatus.ACCEPTED, OrderStatus.READY, OrderStatus.PICKED_UP]),
+            )
+        )
+        active_orders = list(active_orders_res.scalars().all())
+        for o in active_orders:
+            if o.restaurant_id not in restaurants_by_id:
+                rest = await get_cached_restaurant(db, o.restaurant_id)
+                if rest is not None:
+                    restaurants_by_id[o.restaurant_id] = rest
     await db.commit()
 
     redis = get_redis()
     try:
-        await redis.geoadd("riders:geo", [body.lng, body.lat, str(rider_id)])
-        await redis.set(f"rider:alive:{rider_id}", "1", ex=settings.RIDER_OFFLINE_SECONDS)
+        pipe = redis.pipeline()
+        pipe.geoadd("riders:geo", [body.lng, body.lat, str(rider_id)])
+        pipe.set(f"rider:alive:{rider_id}", "1", ex=settings.RIDER_OFFLINE_SECONDS)
+        await pipe.execute()
     except Exception as exc:
         raise AppException(503, "REDIS_UNAVAILABLE", "Location store temporarily unavailable") from exc
 
@@ -214,8 +223,7 @@ async def accept_dispatch_offer(
     order.updated_at = now
     rider.active_orders += 1
 
-    rest_res = await db.execute(select(Restaurant).where(Restaurant.id == order.restaurant_id))
-    restaurant = rest_res.scalar_one_or_none()
+    restaurant = await get_cached_restaurant(db, order.restaurant_id)
 
     await db.commit()
 

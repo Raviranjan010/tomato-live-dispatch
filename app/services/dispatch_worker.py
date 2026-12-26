@@ -19,6 +19,7 @@ from app.services.state_machine import (
     DISPATCH_QUEUED_SET,
     DISPATCH_RETRY_ZSET,
     enqueue_dispatch_orders,
+    get_cached_restaurant,
 )
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,8 @@ class DispatchManager:
         self._retries_flushed: int = 0
         self._worker_errors: int = 0
         self._last_error: str | None = None
+        self._ready_backlog: int = 0
+        self._backlog_checked_at: float = 0.0
 
     def health_snapshot(self) -> dict:
         """Return health status and runtime counters for dispatch, reaper, and retry tasks."""
@@ -325,21 +328,22 @@ class DispatchManager:
             if active_offer_res.first() is not None:
                 return False
 
-            rest_res = await db.execute(
-                select(Restaurant).where(Restaurant.id == order.restaurant_id)
-            )
-            restaurant = rest_res.scalar_one_or_none()
+            restaurant = await get_cached_restaurant(db, order.restaurant_id)
             if restaurant is None:
                 return False
 
-            # Check READY backlog near restaurant for surge-aware dispatch
-            backlog_res = await db.execute(
-                select(func.count(Order.id)).where(
-                    Order.status == OrderStatus.READY,
-                    Order.assigned_rider_id.is_(None),
+            # Refresh READY backlog at most once every 2s instead of per-order COUNT(*)
+            now_mono = time.monotonic()
+            if now_mono - self._backlog_checked_at >= 2.0:
+                backlog_res = await db.execute(
+                    select(func.count(Order.id)).where(
+                        Order.status == OrderStatus.READY,
+                        Order.assigned_rider_id.is_(None),
+                    )
                 )
-            )
-            ready_backlog = int(backlog_res.scalar() or 0)
+                self._ready_backlog = int(backlog_res.scalar() or 0)
+                self._backlog_checked_at = now_mono
+            ready_backlog = self._ready_backlog
 
             async def _fetch_alive_candidates(radius_km: float) -> list[tuple[uuid.UUID, float]]:
                 geo_results = await redis.geosearch(

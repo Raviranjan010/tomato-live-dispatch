@@ -10,6 +10,7 @@ riders over capacity, ZERO HTTP 500s, and 100% order assignment.
 import argparse
 import asyncio
 from collections import Counter
+from datetime import datetime
 import hashlib
 import hmac
 import json
@@ -51,6 +52,7 @@ async def rider_loop(
     offer_timeout_seconds: float,
     ping_interval_seconds: float,
     total_orders: int,
+    created_orders: dict[str, str],
     producer_done: asyncio.Event,
     drain_deadline_box: list[float | None],
     assigned_order_ids: set[str],
@@ -99,10 +101,11 @@ async def rider_loop(
                     stats["location_pings"] += 1
                     last_ping_ts = now
 
-            # 2. Attempt any late-held offers strictly after server expiration window
+            # 2. Attempt any late-held offers strictly after server expires_at + clock skew margin
             still_waiting: list[tuple[dict, float]] = []
-            for held_offer, fire_at in held_late_offers:
-                if now >= fire_at:
+            now_wall = time.time()
+            for held_offer, fire_wall_ts in held_late_offers:
+                if now_wall >= fire_wall_ts:
                     late_resp = await timed_request(
                         client,
                         "POST",
@@ -120,11 +123,12 @@ async def rider_loop(
                         oid = held_offer["order_id"]
                         async with accept_lock:
                             accepted_by_order.setdefault(oid, []).append(rider["id"])
-                            assigned_order_ids.add(oid)
-                            assigned_at_ts.setdefault(oid, time.monotonic())
+                            if oid in created_orders:
+                                assigned_order_ids.add(oid)
+                                assigned_at_ts.setdefault(oid, time.monotonic())
                         active_orders.append({"id": oid, "step": "ASSIGNED", "ticks": 0})
                 elif not all_assigned and not drain_expired:
-                    still_waiting.append((held_offer, fire_at))
+                    still_waiting.append((held_offer, fire_wall_ts))
             held_late_offers = still_waiting
 
             # 3. Poll and handle offers while unassigned orders remain
@@ -146,8 +150,12 @@ async def rider_loop(
                                     for o, _ in held_late_offers
                                 )
                                 if not already:
+                                    try:
+                                        exp_wall = datetime.fromisoformat(offer["expires_at"]).timestamp()
+                                    except (KeyError, ValueError):
+                                        exp_wall = time.time() + offer_timeout_seconds
                                     held_late_offers.append(
-                                        (offer, now + offer_timeout_seconds + 2.0)
+                                        (offer, max(time.time(), exp_wall) + 3.0)
                                     )
                                     stats["offers_held_late"] += 1
                                 continue
@@ -167,8 +175,9 @@ async def rider_loop(
                                 oid = offer["order_id"]
                                 async with accept_lock:
                                     accepted_by_order.setdefault(oid, []).append(rider["id"])
-                                    assigned_order_ids.add(oid)
-                                    assigned_at_ts.setdefault(oid, time.monotonic())
+                                    if oid in created_orders:
+                                        assigned_order_ids.add(oid)
+                                        assigned_at_ts.setdefault(oid, time.monotonic())
                                 active_orders.append({"id": oid, "step": "ASSIGNED", "ticks": 0})
                             elif acc.status_code == 409:
                                 stats["accept_conflicts_409"] += 1
@@ -478,6 +487,7 @@ async def run_simulation(
                     offer_timeout_seconds,
                     ping_interval_seconds,
                     num_orders,
+                    created_orders,
                     producer_done,
                     drain_deadline_box,
                     assigned_order_ids,

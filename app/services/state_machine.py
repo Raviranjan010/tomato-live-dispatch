@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 import json
 import logging
+import time
 import uuid
 
 import redis.asyncio as aioredis
@@ -68,6 +69,23 @@ _VALID_FORWARD_TRANSITIONS: dict[OrderStatus, set[OrderStatus]] = {
 
 _TERMINAL_STATUSES = {OrderStatus.DELIVERED, OrderStatus.CANCELLED}
 logger = logging.getLogger(__name__)
+_RESTAURANT_CACHE: dict[uuid.UUID, tuple[float, Restaurant]] = {}
+_RESTAURANT_CACHE_TTL_S = 300.0
+
+
+async def get_cached_restaurant(db: AsyncSession, restaurant_id: uuid.UUID) -> Restaurant | None:
+    """Fetch Restaurant with a short in-process TTL cache to avoid repeated lookups."""
+    now_mono = time.monotonic()
+    cached = _RESTAURANT_CACHE.get(restaurant_id)
+    if cached is not None and (now_mono - cached[0]) < _RESTAURANT_CACHE_TTL_S:
+        return cached[1]
+    res = await db.execute(select(Restaurant).where(Restaurant.id == restaurant_id))
+    restaurant = res.scalar_one_or_none()
+    if restaurant is not None:
+        if len(_RESTAURANT_CACHE) > 2000:
+            _RESTAURANT_CACHE.clear()
+        _RESTAURANT_CACHE[restaurant_id] = (now_mono, restaurant)
+    return restaurant
 
 
 def track_channel(order_id: uuid.UUID | str) -> str:
@@ -244,8 +262,9 @@ async def transition_order_status(
         rider_res = await db.execute(select(Rider).where(Rider.id == order.assigned_rider_id))
         assigned_rider = rider_res.scalar_one_or_none()
 
-    rest_res = await db.execute(select(Restaurant).where(Restaurant.id == order.restaurant_id))
-    restaurant = rest_res.scalar_one_or_none()
+    restaurant: Restaurant | None = None
+    if assigned_rider is not None:
+        restaurant = await get_cached_restaurant(db, order.restaurant_id)
 
     db.add(
         OrderEvent(

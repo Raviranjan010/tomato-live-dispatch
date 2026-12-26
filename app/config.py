@@ -47,7 +47,7 @@ class Settings(BaseSettings):
     GEMINI_MODEL: str = "gemini-2.5-flash"
 
     DISPATCH_RADIUS_KM: float = 5.0
-    DISPATCH_WORKERS: int = 4
+    DISPATCH_WORKERS: int = 6
     OFFER_TIMEOUT_SECONDS: int = 30
     OFFER_COOLDOWN_SECONDS: int = 30
     RIDER_OFFLINE_SECONDS: int = 60

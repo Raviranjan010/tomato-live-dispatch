@@ -75,7 +75,7 @@ class ActorContext:
     email: str
 
 
-_ACTOR_CACHE_TTL_SECONDS = 30.0
+_ACTOR_CACHE_TTL_SECONDS = 120.0
 _ACTOR_CACHE_MAX_SIZE = 5000
 _ACTOR_CACHE: dict[uuid.UUID, tuple[float, ActorContext]] = {}
 
