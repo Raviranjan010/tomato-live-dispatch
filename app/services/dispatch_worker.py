@@ -12,7 +12,12 @@ from app.database import get_session_factory
 from app.models import DispatchOffer, OfferStatus, Order, OrderStatus, Restaurant, Rider
 from app.redis_client import get_redis
 from app.services.geo import haversine_km
-from app.services.state_machine import DISPATCH_QUEUE_KEY, DISPATCH_RETRY_ZSET
+from app.services.state_machine import (
+    DISPATCH_QUEUE_KEY,
+    DISPATCH_QUEUED_SET,
+    DISPATCH_RETRY_ZSET,
+    enqueue_dispatch_orders,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -23,18 +28,42 @@ class DispatchManager:
     def __init__(self) -> None:
         self._stop_event = asyncio.Event()
         self._retry_wakeup = asyncio.Event()
-        self._retry_active = True
+        self._next_retry_delay_s: float = 60.0
         self._inflight_tasks: set[asyncio.Task] = set()
         self._worker_tasks: list[asyncio.Task] = []
         self._reaper_task: asyncio.Task | None = None
         self._retry_task: asyncio.Task | None = None
+
+    async def _sanitize_queue_on_start(self) -> None:
+        """Deduplicate any bloated backlog in Redis dispatch queue on process boot."""
+        try:
+            redis = get_redis()
+            sample = await redis.lrange(DISPATCH_QUEUE_KEY, 0, 500)
+            unique_valid: list[str] = []
+            seen: set[str] = set()
+            for raw_id in sample:
+                try:
+                    canonical = str(uuid.UUID(str(raw_id)))
+                except ValueError:
+                    continue
+                if canonical not in seen:
+                    seen.add(canonical)
+                    unique_valid.append(canonical)
+            pipe = redis.pipeline()
+            pipe.delete(DISPATCH_QUEUE_KEY, DISPATCH_QUEUED_SET, DISPATCH_RETRY_ZSET)
+            await pipe.execute()
+            if unique_valid:
+                await enqueue_dispatch_orders(redis, unique_valid, prioritize=False)
+        except Exception as exc:
+            logger.warning("Queue sanitize on startup skipped: %s", exc)
 
     async def start(self) -> None:
         """Start background worker dispatcher, retry flusher, and reaper asyncio tasks."""
         settings = get_settings()
         self._stop_event.clear()
         self._retry_wakeup.clear()
-        self._retry_active = True
+        self._next_retry_delay_s = 60.0
+        await self._sanitize_queue_on_start()
         worker_count = max(1, settings.DISPATCH_WORKERS)
         self._worker_tasks = [
             asyncio.create_task(self._worker_loop(worker_count), name="dispatch-worker")
@@ -90,6 +119,7 @@ class DispatchManager:
                     sem.release()
                     continue
                 _, raw_order_id = item
+                await redis.srem(DISPATCH_QUEUED_SET, raw_order_id)
                 task = asyncio.create_task(self._run_dispatch_task(raw_order_id, sem))
                 self._inflight_tasks.add(task)
                 task.add_done_callback(self._inflight_tasks.discard)
@@ -102,18 +132,17 @@ class DispatchManager:
                 await asyncio.sleep(1.0)
 
     async def _retry_loop(self) -> None:
-        """Flush delayed retry orders; sleeps up to 60s when retry ZSET is empty."""
+        """Flush delayed retry orders; sleeps until next due retry or 60s when ZSET is empty."""
         while not self._stop_event.is_set():
             try:
-                has_pending = await self._flush_due_retries()
-                self._retry_active = has_pending
+                wait_timeout = await self._flush_due_retries()
+                self._next_retry_delay_s = wait_timeout
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.exception("Error in dispatch retry loop: %s", exc)
-                self._retry_active = False
+                wait_timeout = 5.0
 
-            wait_timeout = 0.5 if self._retry_active else 60.0
             self._retry_wakeup.clear()
             if self._stop_event.is_set():
                 break
@@ -132,9 +161,28 @@ class DispatchManager:
                 stopper.cancel()
                 raise
 
-    async def _schedule_retry(self, redis, order_id: uuid.UUID, delay_s: float = 0.5) -> None:
-        await redis.zadd(DISPATCH_RETRY_ZSET, {str(order_id): time.time() + delay_s})
-        self._retry_active = True
+    @staticmethod
+    def _retry_delay_for_order(order: Order, now: datetime, contended: bool = False) -> float | None:
+        """Compute bounded backoff delay for retrying unassigned orders (None stops retries)."""
+        if contended:
+            return 0.5
+        ref_time = order.ready_at or order.updated_at
+        age_s = max(0.0, (now - ref_time).total_seconds())
+        if age_s >= 1800:
+            return None
+        if age_s < 20:
+            return 1.5
+        if age_s < 90:
+            return 5.0
+        if age_s < 300:
+            return 15.0
+        return 60.0
+
+    async def _schedule_retry(self, redis, order: Order, now: datetime, contended: bool = False) -> None:
+        delay_s = self._retry_delay_for_order(order, now, contended=contended)
+        if delay_s is None:
+            return
+        await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + delay_s})
         self._retry_wakeup.set()
 
     async def _reaper_loop(self) -> None:
@@ -153,21 +201,19 @@ class DispatchManager:
             except asyncio.TimeoutError:
                 continue
 
-    async def _flush_due_retries(self) -> bool:
-        """Move delayed retry orders whose backoff expired back into dispatch:queue."""
+    async def _flush_due_retries(self) -> float:
+        """Move due retry orders into dispatch:queue and return seconds until next retry."""
         redis = get_redis()
         now_ts = time.time()
         due_ids = await redis.zrangebyscore(DISPATCH_RETRY_ZSET, min=0, max=now_ts, start=0, num=200)
-        if not due_ids:
-            remaining = await redis.zcard(DISPATCH_RETRY_ZSET)
-            return bool(remaining and remaining > 0)
-        pipe = redis.pipeline()
-        for oid in due_ids:
-            pipe.zrem(DISPATCH_RETRY_ZSET, oid)
-            pipe.rpush(DISPATCH_QUEUE_KEY, oid)
-        pipe.zcard(DISPATCH_RETRY_ZSET)
-        results = await pipe.execute()
-        return bool(results[-1] and results[-1] > 0)
+        if due_ids:
+            await redis.zrem(DISPATCH_RETRY_ZSET, *due_ids)
+            await enqueue_dispatch_orders(redis, due_ids, prioritize=False)
+        next_entry = await redis.zrange(DISPATCH_RETRY_ZSET, 0, 0, withscores=True)
+        if not next_entry:
+            return 60.0
+        _, next_score = next_entry[0]
+        return max(0.25, min(30.0, float(next_score) - time.time()))
 
     async def dispatch_order(self, raw_order_id: str) -> bool:
         """Select nearest alive, eligible rider with strict active+pending < capacity."""
@@ -389,7 +435,7 @@ class DispatchManager:
                 pass
 
             if not ordered_candidates:
-                await self._schedule_retry(redis, order.id)
+                await self._schedule_retry(redis, order, now, contended=False)
                 return False
 
             # Lock the chosen rider row atomically so parallel dispatch workers never exceed
@@ -418,7 +464,7 @@ class DispatchManager:
                     break
 
             if chosen_rider is None:
-                await self._schedule_retry(redis, order.id)
+                await self._schedule_retry(redis, order, now, contended=True)
                 return False
 
             offer = DispatchOffer(
@@ -466,8 +512,9 @@ class DispatchManager:
                 )
                 requeue_order_ids = {str(oid) for oid in ready_orders_res.scalars().all()}
 
-            # Lost queue job recovery: find READY unassigned orders older than 4s with no active PENDING offer
+            # Lost queue job recovery: only scan recent READY orders (< 30m) without an active PENDING offer
             lost_cutoff = now - timedelta(seconds=4)
+            stale_cutoff = now - timedelta(minutes=30)
             active_pending_subq = (
                 select(DispatchOffer.order_id)
                 .where(
@@ -477,12 +524,16 @@ class DispatchManager:
                 .scalar_subquery()
             )
             orphan_res = await db.execute(
-                select(Order.id).where(
+                select(Order.id)
+                .where(
                     Order.status == OrderStatus.READY,
                     Order.assigned_rider_id.is_(None),
                     Order.updated_at <= lost_cutoff,
+                    Order.updated_at >= stale_cutoff,
                     Order.id.notin_(active_pending_subq),
                 )
+                .order_by(Order.updated_at.desc())
+                .limit(200)
             )
             orphan_order_ids = [str(oid) for oid in orphan_res.scalars().all()]
 
@@ -500,19 +551,31 @@ class DispatchManager:
 
             await db.commit()
 
-        for oid in orphan_order_ids:
-            if oid in requeue_order_ids:
-                continue
-            in_retry = await redis.zscore(DISPATCH_RETRY_ZSET, oid)
-            if in_retry is None:
-                claimed = await redis.set(f"dispatch:requeue_guard:{oid}", "1", ex=4, nx=True)
-                if claimed:
-                    requeue_order_ids.add(oid)
+        candidates_to_check = [oid for oid in orphan_order_ids if oid not in requeue_order_ids]
+        if candidates_to_check:
+            check_pipe = redis.pipeline()
+            for oid in candidates_to_check:
+                check_pipe.zscore(DISPATCH_RETRY_ZSET, oid)
+                check_pipe.sismember(DISPATCH_QUEUED_SET, oid)
+            check_results = await check_pipe.execute()
+
+            need_guard: list[str] = []
+            for idx, oid in enumerate(candidates_to_check):
+                in_retry = check_results[idx * 2]
+                in_queue = check_results[idx * 2 + 1]
+                if in_retry is None and not in_queue:
+                    need_guard.append(oid)
+
+            if need_guard:
+                guard_pipe = redis.pipeline()
+                for oid in need_guard:
+                    guard_pipe.set(f"dispatch:requeue_guard:{oid}", "1", ex=15, nx=True)
+                guard_results = await guard_pipe.execute()
+                for oid, claimed in zip(need_guard, guard_results):
+                    if claimed:
+                        requeue_order_ids.add(oid)
 
         if requeue_order_ids:
-            pipe = redis.pipeline()
-            for oid in requeue_order_ids:
-                pipe.rpush(DISPATCH_QUEUE_KEY, oid)
-            await pipe.execute()
+            await enqueue_dispatch_orders(redis, requeue_order_ids, prioritize=False)
 
         return expired_count

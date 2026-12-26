@@ -23,7 +23,37 @@ from app.models import (
 from app.services.geo import compute_order_eta
 
 DISPATCH_QUEUE_KEY = "dispatch:queue"
+DISPATCH_QUEUED_SET = "dispatch:queued"
 DISPATCH_RETRY_ZSET = "dispatch:retry"
+
+
+async def enqueue_dispatch_orders(
+    redis: aioredis.Redis,
+    order_ids: list[str] | set[str],
+    prioritize: bool = False,
+) -> int:
+    """Enqueue unique order IDs into Redis dispatch queue without duplicating pending entries."""
+    unique_ids = list(dict.fromkeys(str(oid) for oid in order_ids if oid))
+    if not unique_ids:
+        return 0
+
+    pipe = redis.pipeline()
+    for oid in unique_ids:
+        pipe.sadd(DISPATCH_QUEUED_SET, oid)
+    added_flags = await pipe.execute()
+
+    new_ids = [oid for oid, added in zip(unique_ids, added_flags) if added]
+    if not new_ids:
+        return 0
+
+    push_pipe = redis.pipeline()
+    for oid in new_ids:
+        if prioritize:
+            push_pipe.lpush(DISPATCH_QUEUE_KEY, oid)
+        else:
+            push_pipe.rpush(DISPATCH_QUEUE_KEY, oid)
+    await push_pipe.execute()
+    return len(new_ids)
 
 # Valid non-cancellation edges in the order lifecycle
 _VALID_FORWARD_TRANSITIONS: dict[OrderStatus, set[OrderStatus]] = {
@@ -230,7 +260,7 @@ async def transition_order_status(
     await db.refresh(order)
 
     if enqueue_dispatch:
-        await redis.rpush(DISPATCH_QUEUE_KEY, str(order.id))
+        await enqueue_dispatch_orders(redis, [str(order.id)], prioritize=True)
 
     await publish_order_tracking_event(
         redis, order, assigned_rider, event_type="status_update", restaurant=restaurant

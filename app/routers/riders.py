@@ -18,7 +18,7 @@ from app.schemas import (
     RiderOfferItem,
     RiderOffersResponse,
 )
-from app.services.state_machine import DISPATCH_QUEUE_KEY, publish_order_tracking_event
+from app.services.state_machine import enqueue_dispatch_orders, publish_order_tracking_event
 
 router = APIRouter(prefix="/api/riders", tags=["riders"])
 
@@ -266,6 +266,6 @@ async def reject_dispatch_offer(
 
     if should_requeue:
         redis = get_redis()
-        await redis.rpush(DISPATCH_QUEUE_KEY, str(offer.order_id))
+        await enqueue_dispatch_orders(redis, [str(offer.order_id)], prioritize=True)
 
     return {"offer_id": str(offer.id), "status": offer.status.value, "requeued": should_requeue}
