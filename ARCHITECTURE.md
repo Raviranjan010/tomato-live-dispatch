@@ -24,8 +24,8 @@
 |   /api/support/ask|delays Gemini tool-calling (per-tool ownership checks)     |
 |                                                                               |
 |  FastAPI Lifespan Tasks:                                                      |
-|   DispatchManager: 4 workers (dedicated BLPOP socket) + adaptive retry flusher |
-|                    + 2s reaper (SKIP LOCKED expiry, inflight & orphan sweep)  |
+|   DispatchManager: 6 workers (dedicated BLPOP socket) + adaptive retry flusher |
+|                    + 2s reaper (SKIP LOCKED expiry, inflight & 48h escalation) |
 |   TrackingHub:     1 dedicated Redis PSUBSCRIBE order:track:* -> asyncio.Queues|
 +---------------------+-----------------------------------+---------------------+
                       |                                   |
@@ -73,12 +73,13 @@ Seven PostgreSQL tables enforce relational and concurrency invariants at the sto
 
 ## 4. Queue Recovery, Failure Handling & Known Limitations
 
-- **Separated Redis Connection Pools:** `app/redis_client.py` isolates fast non-blocking commands (`socket_timeout=5s`), `BLPOP` blocking pops (`socket_timeout=25s > BLPOP 5s`, torn down explicitly on shutdown via `close_blocking_redis()`), and `TrackingHub` `PSUBSCRIBE` (`socket_timeout=None`), preventing blocking pops or idle NAT drops from starving command sockets.
+- **Separated Redis Connection Pools (<= 50 Connection Budget):** `app/redis_client.py` isolates fast non-blocking commands (`max_connections=35`, `socket_timeout=5s`), `BLPOP` blocking pops (`max_connections=5`, `socket_timeout=25s > BLPOP 5s`, torn down explicitly on shutdown via `close_blocking_redis()` + `disconnect(inuse_connections=True)`), and `TrackingHub` `PSUBSCRIBE` (`max_connections=5`, `socket_timeout=None`), capping total connections at `45 <= 50` for Render Valkey 8.1.3.
+- **Complete Redis Flush / Reboot Recovery (Valkey No-Persistence Resilience):** Render Valkey 8.1.3 (`25 MB`, `allkeys-lru`, `no persistence`) serves only as volatile working memory. Upon startup or empty `riders:geo`, `_rehydrate_online_riders_in_redis()` rebuilds active rider coordinates and remaining 60s TTLs directly from PostgreSQL, while `reap_expired_offers()` re-enqueues unassigned `READY` orders—all DB invariants (`active_orders`, `assigned_rider_id`) stay authoritative in Neon PostgreSQL.
 - **Non-Destructive Startup & Crash Recovery:** `_recover_pending_work_on_start()` preserves `dispatch:queue` and delayed `dispatch:retry` entries across restarts, recovers interrupted leases from `dispatch:inflight`, and syncs `DISPATCH_QUEUED_SET`. Active `READY` transitions tolerate transient Redis outages cleanly because PostgreSQL commits first and `reap_expired_offers()` re-enqueues unassigned `READY` orders once Redis reconnects.
 - **Retry Escalation (Zero Silent Abandonment):** Orders unable to find an eligible rider escalate after 30 minutes by recording an idempotent `DISPATCH_ESCALATED_NO_RIDER` audit event in `order_events`, incrementing `escalated_unassigned` on `GET /api/dispatch/metrics`, and continuing low-frequency 300s recovery sweeps (plus 5-minute reaper fallback scans up to 48 hours) so production orders never drop silently.
-- **Known Limitations & Hosting Notes:**
-  - `POST /api/riders/:id/location` writes PostgreSQL synchronously per ping alongside Redis; batching DB persistence every 5–10s via a Redis dirty set is the planned next optimization for 10k+ riders.
-  - Render's free web plan runs 1 instance with 15-minute idle sleep (requiring an external `/health` monitor to avoid cold starts) and Render's free PostgreSQL tier has a 30-day expiration window from provisioning.
+- **Known Limitations & Hosting Stack Notes:**
+  - **Live Infrastructure:** Render Free Web (`0.15 CPU`, `512 MB RAM`, Singapore; sleeps after 15 minutes idle), Neon Free PostgreSQL (Singapore; no fixed 30-day expiry), and Render Valkey 8.1.3 (Singapore internal network; `25 MB` / `50` connections / `allkeys-lru` / `no persistence`). Under unthrottled `2.51 orders/s` + `~200 RPS` rider polling, Render's `0.15 CPU` saturates HTTP requests (`p95=15.6s`) compared to multi-core local runs (`p50=1.22s`).
+  - **Location Write Scaling:** `POST /api/riders/:id/location` writes PostgreSQL synchronously per ping alongside Redis; batching DB persistence every 5–10s via a Redis dirty set is the planned next optimization for 10k+ riders.
 
 ---
 
