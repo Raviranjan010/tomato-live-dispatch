@@ -22,27 +22,32 @@ class DispatchManager:
 
     def __init__(self) -> None:
         self._stop_event = asyncio.Event()
+        self._retry_wakeup = asyncio.Event()
+        self._retry_active = True
+        self._inflight_tasks: set[asyncio.Task] = set()
         self._worker_tasks: list[asyncio.Task] = []
         self._reaper_task: asyncio.Task | None = None
         self._retry_task: asyncio.Task | None = None
 
     async def start(self) -> None:
-        """Start background worker pool, retry flusher, and reaper asyncio tasks."""
+        """Start background worker dispatcher, retry flusher, and reaper asyncio tasks."""
         settings = get_settings()
         self._stop_event.clear()
+        self._retry_wakeup.clear()
+        self._retry_active = True
         worker_count = max(1, settings.DISPATCH_WORKERS)
         self._worker_tasks = [
-            asyncio.create_task(self._worker_loop(), name=f"dispatch-worker-{i}")
-            for i in range(worker_count)
+            asyncio.create_task(self._worker_loop(worker_count), name="dispatch-worker")
         ]
         self._reaper_task = asyncio.create_task(self._reaper_loop(), name="offer-reaper")
         self._retry_task = asyncio.create_task(self._retry_loop(), name="dispatch-retry-flusher")
-        logger.info("DispatchManager started %d workers, retry flusher, and reaper", worker_count)
+        logger.info("DispatchManager started %d-slot worker, retry flusher, and reaper", worker_count)
 
     async def stop(self) -> None:
         """Gracefully stop background tasks on application shutdown."""
         self._stop_event.set()
-        tasks = [*self._worker_tasks]
+        self._retry_wakeup.set()
+        tasks = [*self._worker_tasks, *list(self._inflight_tasks)]
         if self._reaper_task is not None:
             tasks.append(self._reaper_task)
         if self._retry_task is not None:
@@ -57,37 +62,80 @@ class DispatchManager:
                 except asyncio.CancelledError:
                     pass
         self._worker_tasks.clear()
+        self._inflight_tasks.clear()
         logger.info("DispatchManager stopped cleanly")
 
-    async def _worker_loop(self) -> None:
-        """Consume order IDs from Redis dispatch queue and create timed offers."""
+    async def _run_dispatch_task(self, raw_order_id: str, sem: asyncio.Semaphore) -> None:
+        try:
+            await self.dispatch_order(raw_order_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("Error dispatching order %s: %s", raw_order_id, exc)
+        finally:
+            sem.release()
+
+    async def _worker_loop(self, worker_count: int = 4) -> None:
+        """Consume order IDs with a single long-poll BLPOP and fan out up to worker_count tasks."""
         redis = get_redis()
+        sem = asyncio.Semaphore(worker_count)
         while not self._stop_event.is_set():
+            await sem.acquire()
+            if self._stop_event.is_set():
+                sem.release()
+                break
             try:
-                item = await redis.blpop(DISPATCH_QUEUE_KEY, timeout=1)
+                item = await redis.blpop(DISPATCH_QUEUE_KEY, timeout=30)
                 if item is None:
+                    sem.release()
                     continue
                 _, raw_order_id = item
-                await self.dispatch_order(raw_order_id)
+                task = asyncio.create_task(self._run_dispatch_task(raw_order_id, sem))
+                self._inflight_tasks.add(task)
+                task.add_done_callback(self._inflight_tasks.discard)
             except asyncio.CancelledError:
+                sem.release()
                 raise
             except Exception as exc:
+                sem.release()
                 logger.exception("Error in dispatch worker loop: %s", exc)
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(1.0)
 
     async def _retry_loop(self) -> None:
-        """Flush delayed retry orders back into dispatch:queue every 0.5s."""
+        """Flush delayed retry orders; sleeps up to 60s when retry ZSET is empty."""
         while not self._stop_event.is_set():
             try:
-                await self._flush_due_retries()
+                has_pending = await self._flush_due_retries()
+                self._retry_active = has_pending
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.exception("Error in dispatch retry loop: %s", exc)
+                self._retry_active = False
+
+            wait_timeout = 0.5 if self._retry_active else 60.0
+            self._retry_wakeup.clear()
+            if self._stop_event.is_set():
+                break
+            waiter = asyncio.create_task(self._retry_wakeup.wait())
+            stopper = asyncio.create_task(self._stop_event.wait())
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=0.5)
-            except asyncio.TimeoutError:
-                continue
+                done, pending = await asyncio.wait(
+                    {waiter, stopper},
+                    timeout=wait_timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pending:
+                    p.cancel()
+            except asyncio.CancelledError:
+                waiter.cancel()
+                stopper.cancel()
+                raise
+
+    async def _schedule_retry(self, redis, order_id: uuid.UUID, delay_s: float = 0.5) -> None:
+        await redis.zadd(DISPATCH_RETRY_ZSET, {str(order_id): time.time() + delay_s})
+        self._retry_active = True
+        self._retry_wakeup.set()
 
     async def _reaper_loop(self) -> None:
         """Expire timed-out PENDING offers and re-enqueue unassigned READY orders."""
@@ -105,18 +153,21 @@ class DispatchManager:
             except asyncio.TimeoutError:
                 continue
 
-    async def _flush_due_retries(self) -> None:
+    async def _flush_due_retries(self) -> bool:
         """Move delayed retry orders whose backoff expired back into dispatch:queue."""
         redis = get_redis()
         now_ts = time.time()
         due_ids = await redis.zrangebyscore(DISPATCH_RETRY_ZSET, min=0, max=now_ts, start=0, num=200)
         if not due_ids:
-            return
+            remaining = await redis.zcard(DISPATCH_RETRY_ZSET)
+            return bool(remaining and remaining > 0)
         pipe = redis.pipeline()
         for oid in due_ids:
             pipe.zrem(DISPATCH_RETRY_ZSET, oid)
             pipe.rpush(DISPATCH_QUEUE_KEY, oid)
-        await pipe.execute()
+        pipe.zcard(DISPATCH_RETRY_ZSET)
+        results = await pipe.execute()
+        return bool(results[-1] and results[-1] > 0)
 
     async def dispatch_order(self, raw_order_id: str) -> bool:
         """Select nearest alive, eligible rider with strict active+pending < capacity."""
@@ -338,7 +389,7 @@ class DispatchManager:
                 pass
 
             if not ordered_candidates:
-                await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 0.5})
+                await self._schedule_retry(redis, order.id)
                 return False
 
             # Lock the chosen rider row atomically so parallel dispatch workers never exceed
@@ -367,7 +418,7 @@ class DispatchManager:
                     break
 
             if chosen_rider is None:
-                await redis.zadd(DISPATCH_RETRY_ZSET, {str(order.id): time.time() + 0.5})
+                await self._schedule_retry(redis, order.id)
                 return False
 
             offer = DispatchOffer(
