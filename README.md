@@ -113,11 +113,11 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 | M1 Auth, roles & error envelope | Done | JWT roles (`customer`, `restaurant`, `rider`, `admin`), startup admin seed, global `{"error": ...}` handler |
 | M2 Order state machine & idempotency | Done | `PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED`, cancellations, `Idempotency-Key` (`201`/`200`) |
 | M3 Rider locations & offline TTL | Done | Redis `GEOADD`/`GEOSEARCH` + `SETEX 60` (`rider:alive:{id}`) + lock-free DB update |
-| M4 Concurrent dispatch & reaper | Done | 4 async workers, deduplicated queue + adaptive-backoff retry flusher, 2s reaper, 30s timeout/cooldown, `FOR UPDATE` + DB constraints |
+| M4 Concurrent dispatch & reaper | Done | 6 async workers, deduplicated queue + adaptive-backoff retry flusher, 2s reaper, 30s timeout/cooldown, `FOR UPDATE` + DB constraints |
 | M5 Live SSE tracking & ETA | Done | Shared `TrackingHub` Redis `PSUBSCRIBE`, DB closed pre-stream, restaurant-aware Haversine ETA |
 | M6 Signed payment webhooks | Done | Raw-body HMAC-SHA256, 300s replay window, `data.amount >= total`, `PAID` downgrade guard, `webhook_events` |
 | M7 AI support & ops delay summary | Done | `google-genai` tool loop (`get_order_status`, `get_rider_location`, `classify_delay_reason`, `get_my_recent_orders`) + `GET /api/support/delays` |
-| G1 Concurrency integration tests | Done | `15/15` passing in `tests/test_dispatch_concurrency.py` |
+| G1 Concurrency integration tests | Done | `19/19` passing in `tests/test_dispatch_concurrency.py` |
 | G2 Load simulator (`100` riders, `300` orders) | Done | `scripts/simulate.py` verified (`0` double assignments, `0` over capacity, `0` HTTP `500`s) |
 | Bonus: 2-order route batching | Done | Same-restaurant + `<= 2.5 km` drop affinity boost without exceeding `capacity` |
 | Bonus: Surge-aware assignment | Done | Redis zone backlog vs. slots expands search radius up to `1.5x` (`GET /api/dispatch/metrics`) |
@@ -143,6 +143,11 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 - **Timing Windows:** `total=112.45s` (`workload=83.48s` at `3.59 orders/s`, `drain=27.38s`, `audit=1.59s`), `1797` GPS pings at `5.0s` cadence
 - **Accuracy & Invariants:** `300/300` created, `300/300` marked `READY`, `300/300` assigned and delivered on API audit, `201` ignored offers rotated, `3/3` late accepts rejected `409` (`0` unexpected `200`), `0` double assignments, `0` riders over capacity, `0` HTTP `500`s, `60/60` SSE streams (`373` frames: `294` status + `19` location events)
 - **Latency:** `READY->assigned p50=1.22s / p95=2.94s / max=33.81s`; API latency `p50=159.77ms / p95=804.96ms / max=18071.23ms`
+
+### 100-Rider / 300-Order Live Render Simulation (`https://tomato-live-backend-1szx.onrender.com`)
+- **Timing Windows:** `total=490.49s` (`workload=344.06s` at `0.87 orders/s`, `drain=65.03s`, `audit=81.39s`), `3185` GPS pings at `5.0s` cadence
+- **Accuracy & Invariants:** `300/300` created, `300/300` marked `READY`, `300/300` assigned and delivered on API audit, `233` ignored offers rotated, `22/22` late accepts rejected `409` (`0` unexpected `200`), `0` double assignments, `0` riders over capacity, `0` HTTP `500`s, `60/60` SSE streams (`386` frames: `266` status + `60` location events)
+- **Latency:** `READY->assigned p50=26.78s / p95=229.5s / max=325.62s`; API latency `p50=4038.11ms / p95=12280.41ms / max=30166.45ms`
 
 ---
 
