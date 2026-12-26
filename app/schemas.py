@@ -24,8 +24,8 @@ class ErrorResponse(BaseModel):
 
 
 class Coordinates(BaseModel):
-    lat: float = Field(ge=-90.0, le=90.0)
-    lng: float = Field(ge=-180.0, le=180.0)
+    lat: float = Field(ge=-85.051128, le=85.051128, allow_inf_nan=False)
+    lng: float = Field(ge=-180.0, le=180.0, allow_inf_nan=False)
 
 
 class EvalActorsRequest(BaseModel):
@@ -68,8 +68,8 @@ class RegisterRequest(BaseModel):
     email: str = Field(min_length=3, max_length=255)
     password: str = Field(min_length=4, max_length=128)
     role: UserRole = UserRole.customer
-    lat: float | None = Field(default=None, ge=-90.0, le=90.0)
-    lng: float | None = Field(default=None, ge=-180.0, le=180.0)
+    lat: float | None = Field(default=None, ge=-85.051128, le=85.051128, allow_inf_nan=False)
+    lng: float | None = Field(default=None, ge=-180.0, le=180.0, allow_inf_nan=False)
     capacity: int = Field(default=2, ge=1, le=20)
 
 
@@ -88,16 +88,16 @@ class TokenResponse(BaseModel):
 
 class OrderItemInput(BaseModel):
     name: str = "Item"
-    price: Decimal = Field(gt=0)
+    price: Decimal = Field(gt=0, allow_inf_nan=False)
     quantity: int = Field(default=1, ge=1)
 
 
 class CreateOrderRequest(BaseModel):
     restaurant_id: uuid.UUID
-    total: Decimal | None = Field(default=None, gt=0)
+    total: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
     items: list[OrderItemInput] | None = None
-    delivery_lat: float | None = Field(default=None, ge=-90.0, le=90.0)
-    delivery_lng: float | None = Field(default=None, ge=-180.0, le=180.0)
+    delivery_lat: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+    delivery_lng: float | None = Field(default=None, ge=-180.0, le=180.0, allow_inf_nan=False)
     delivery: Coordinates | None = None
 
     @model_validator(mode="after")
@@ -157,8 +157,8 @@ class OrderStatusUpdateResponse(BaseModel):
 
 
 class RiderLocationRequest(BaseModel):
-    lat: float = Field(ge=-90.0, le=90.0)
-    lng: float = Field(ge=-180.0, le=180.0)
+    lat: float = Field(ge=-85.051128, le=85.051128, allow_inf_nan=False)
+    lng: float = Field(ge=-180.0, le=180.0, allow_inf_nan=False)
 
 
 class RiderLocationResponse(BaseModel):

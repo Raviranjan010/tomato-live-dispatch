@@ -25,6 +25,7 @@ from app.services.geo import compute_order_eta
 DISPATCH_QUEUE_KEY = "dispatch:queue"
 DISPATCH_QUEUED_SET = "dispatch:queued"
 DISPATCH_RETRY_ZSET = "dispatch:retry"
+DISPATCH_INFLIGHT_ZSET = "dispatch:inflight"
 
 
 async def enqueue_dispatch_orders(
@@ -260,7 +261,14 @@ async def transition_order_status(
     await db.refresh(order)
 
     if enqueue_dispatch:
-        await enqueue_dispatch_orders(redis, [str(order.id)], prioritize=True)
+        try:
+            await enqueue_dispatch_orders(redis, [str(order.id)], prioritize=True)
+        except Exception as exc:
+            logger.warning(
+                "Dispatch enqueue failed after READY commit for order %s; reaper will recover: %s",
+                order.id,
+                exc,
+            )
 
     await publish_order_tracking_event(
         redis, order, assigned_rider, event_type="status_update", restaurant=restaurant

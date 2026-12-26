@@ -49,6 +49,7 @@ async def rider_loop(
     rider: dict,
     mode: str,
     offer_timeout_seconds: float,
+    ping_interval_seconds: float,
     total_orders: int,
     producer_done: asyncio.Event,
     drain_deadline_box: list[float | None],
@@ -81,8 +82,8 @@ async def rider_loop(
             break
 
         try:
-            # 1. Heartbeat / location ping every ~2.5s (well inside 60s offline TTL)
-            if now - last_ping_ts >= 2.5:
+            # 1. Heartbeat / location ping at configured cadence (default 5s, inside 60s TTL)
+            if now - last_ping_ts >= ping_interval_seconds:
                 lat += random.uniform(-0.0004, 0.0004)
                 lng += random.uniform(-0.0004, 0.0004)
                 ping = await timed_request(
@@ -98,7 +99,7 @@ async def rider_loop(
                     stats["location_pings"] += 1
                     last_ping_ts = now
 
-            # 2. Attempt any late-held offers after expiration window
+            # 2. Attempt any late-held offers strictly after server expiration window
             still_waiting: list[tuple[dict, float]] = []
             for held_offer, fire_at in held_late_offers:
                 if now >= fire_at:
@@ -113,7 +114,7 @@ async def rider_loop(
                     if late_resp.status_code == 409:
                         stats["late_accept_rejected_409"] += 1
                     elif late_resp.status_code == 200:
-                        stats["offers_accepted"] += 1
+                        stats["late_accept_unexpected_200"] += 1
                         if late_resp.json().get("active_orders", 0) > rider["capacity"]:
                             stats["over_capacity_violations"] += 1
                         oid = held_offer["order_id"]
@@ -382,6 +383,15 @@ async def sse_watcher_task(
                     async for line in stream.aiter_lines():
                         if line.startswith("data: "):
                             stats["sse_frames_received"] += 1
+                            try:
+                                ev = json.loads(line[6:])
+                                ev_type = ev.get("event", "")
+                                if ev_type == "location_update":
+                                    stats["sse_location_events"] += 1
+                                elif ev_type in ("status_update", "rider_assigned"):
+                                    stats["sse_status_events"] += 1
+                            except json.JSONDecodeError:
+                                pass
                         if stop_event.is_set():
                             break
     except Exception:
@@ -402,6 +412,7 @@ async def run_simulation(
     duration_seconds: float,
     webhook_secret: str,
     offer_timeout_seconds: float,
+    ping_interval_seconds: float,
     sse_streams: int,
     ignore_pct: float,
     late_pct: float,
@@ -465,6 +476,7 @@ async def run_simulation(
                     r,
                     modes[idx],
                     offer_timeout_seconds,
+                    ping_interval_seconds,
                     num_orders,
                     producer_done,
                     drain_deadline_box,
@@ -485,6 +497,7 @@ async def run_simulation(
             for _ in range(sse_streams)
         ]
 
+        workload_start_ts = time.monotonic()
         await order_producer(
             client,
             actors,
@@ -497,17 +510,21 @@ async def run_simulation(
             stats,
         )
         producer_done.set()
+        workload_elapsed = round(time.monotonic() - workload_start_ts, 2)
+        drain_start_ts = time.monotonic()
         drain_deadline_box[0] = max(
             start_ts + duration_seconds,
             time.monotonic() + max(drain_seconds, 2.5 * offer_timeout_seconds),
         )
 
         await asyncio.gather(*rider_tasks)
+        drain_elapsed = round(time.monotonic() - drain_start_ts, 2)
         sse_stop.set()
         if sse_tasks:
             await asyncio.wait_for(asyncio.gather(*sse_tasks, return_exceptions=True), timeout=10.0)
 
         # Audit every created order via API to verify 100% assignment & 0 double assignments
+        audit_start_ts = time.monotonic()
         double_assignments = [oid for oid, riders in accepted_by_order.items() if len(riders) > 1]
 
         assigned_count = 0
@@ -528,6 +545,7 @@ async def run_simulation(
                 if data.get("status") == "DELIVERED":
                     delivered_audit += 1
 
+        audit_elapsed = round(time.monotonic() - audit_start_ts, 2)
         ready_to_assigned_s = sorted(
             max(0.0, assigned_at_ts[oid] - ready_at_ts[oid])
             for oid in assigned_at_ts
@@ -535,16 +553,23 @@ async def run_simulation(
         )
         latencies_ms.sort()
         elapsed = round(time.monotonic() - start_ts, 2)
+        throughput = round(num_orders / max(workload_elapsed, 0.01), 2)
 
         print("\n=== Tomato Live Simulation Summary ===")
-        print(f"Elapsed seconds           : {elapsed}s")
+        print(
+            f"Timing windows            : total={elapsed}s (workload={workload_elapsed}s, "
+            f"drain={drain_elapsed}s, audit={audit_elapsed}s)"
+        )
+        print(f"Throughput (workload)     : {throughput} orders/s")
         print(f"Riders spawned            : {num_riders} (normal={normal_count}, ignore={ignore_count}, late={late_count})")
+        print(f"Location pings sent       : {stats['location_pings']} (interval={ping_interval_seconds}s)")
         print(f"Orders created            : {stats['orders_created']}/{num_orders}")
-        print(f"Orders marked READY       : {stats['orders_ready']}")
+        print(f"Orders marked READY       : {stats['orders_ready']}/{num_orders}")
         print(f"Offers accepted           : {stats['offers_accepted']}")
         print(f"Offers ignored (mode)     : {stats['offers_ignored']}")
         print(f"Offers held late          : {stats['offers_held_late']}")
         print(f"Late accepts rejected 409 : {stats['late_accept_rejected_409']}")
+        print(f"Late accepts unexpected200: {stats['late_accept_unexpected_200']}")
         print(f"409 race conflicts        : {stats['accept_conflicts_409']}")
         print(f"Orders picked up          : {stats['picked_up']}")
         print(f"Orders delivered (loop)   : {stats['delivered']} (API audit: {delivered_audit})")
@@ -563,15 +588,25 @@ async def run_simulation(
         if sse_streams > 0:
             print(
                 f"SSE streams opened        : {stats['sse_streams_opened']}/{sse_streams} "
-                f"(frames={stats['sse_frames_received']})"
+                f"(frames={stats['sse_frames_received']}, status_ev={stats['sse_status_events']}, "
+                f"loc_ev={stats['sse_location_events']})"
             )
 
         assert stats["orders_created"] == num_orders, f"Only created {stats['orders_created']}/{num_orders}"
+        assert stats["orders_ready"] == num_orders, f"Only marked READY {stats['orders_ready']}/{num_orders}"
         assert assigned_count == num_orders, f"Only {assigned_count}/{num_orders} orders assigned!"
         assert len(double_assignments) == 0, f"Double assignments detected: {double_assignments}"
         assert stats["over_capacity_violations"] == 0, "Rider capacity exceeded!"
         assert stats["http_500s"] == 0, f"HTTP 500 responses observed: {stats['http_500s']}"
-        print("ASSERTION PASSED: 100% orders assigned, 0 double assignments, 0 riders over capacity, 0 HTTP 500s.")
+        assert stats["late_accept_unexpected_200"] == 0, (
+            f"Expired offers unexpectedly accepted: {stats['late_accept_unexpected_200']}"
+        )
+        if sse_streams > 0:
+            assert stats["sse_streams_opened"] == sse_streams, (
+                f"Expected {sse_streams} SSE streams, got {stats['sse_streams_opened']}"
+            )
+            assert stats["sse_frames_received"] >= sse_streams, "Missing initial SSE snapshot frames"
+        print("ASSERTION PASSED: 100% created/ready/assigned, 0 double assignments, 0 over capacity, 0 expired accepts, 0 HTTP 500s.")
 
 
 def main() -> None:
@@ -588,6 +623,12 @@ def main() -> None:
         type=float,
         default=float(os.getenv("OFFER_TIMEOUT_SECONDS", "30")),
         help="Offer timeout seconds for late-accept simulation",
+    )
+    parser.add_argument(
+        "--ping-interval",
+        type=float,
+        default=5.0,
+        help="Rider location ping interval in seconds (default 5.0)",
     )
     parser.add_argument(
         "--sse-streams",
@@ -609,6 +650,7 @@ def main() -> None:
             duration_seconds=args.duration,
             webhook_secret=args.webhook_secret,
             offer_timeout_seconds=args.offer_timeout,
+            ping_interval_seconds=args.ping_interval,
             sse_streams=args.sse_streams,
             ignore_pct=args.ignore_pct,
             late_pct=args.late_pct,

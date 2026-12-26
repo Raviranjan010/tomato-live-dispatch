@@ -1,7 +1,8 @@
 import asyncio
+from datetime import datetime, timezone
 import logging
 
-from app.redis_client import get_redis
+from app.redis_client import get_pubsub_redis
 
 logger = logging.getLogger(__name__)
 
@@ -15,6 +16,20 @@ class TrackingHub:
         self._subscribers: dict[str, set[asyncio.Queue[str]]] = {}
         self._task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
+        self._last_connected_at: datetime | None = None
+        self._last_message_at: datetime | None = None
+        self._last_error: str | None = None
+
+    def health_snapshot(self) -> dict:
+        """Return Pub/Sub subscriber health and active SSE channel counts."""
+        return {
+            "running": self._task is not None and not self._task.done(),
+            "subscribed_channels": len(self._subscribers),
+            "total_clients": sum(len(qset) for qset in self._subscribers.values()),
+            "last_connected_at": self._last_connected_at.isoformat() if self._last_connected_at else None,
+            "last_message_at": self._last_message_at.isoformat() if self._last_message_at else None,
+            "last_error": self._last_error,
+        }
 
     async def start(self) -> None:
         """Start the single background Redis PSUBSCRIBE reader task."""
@@ -70,13 +85,15 @@ class TrackingHub:
                 pass
 
     async def _reader_loop(self) -> None:
-        """Maintain one Redis pubsub connection for all order:track:* channels."""
+        """Maintain one dedicated Redis pubsub connection for all order:track:* channels."""
         while not self._stop_event.is_set():
             pubsub = None
             try:
-                redis = get_redis()
+                redis = get_pubsub_redis()
                 pubsub = redis.pubsub()
                 await pubsub.psubscribe(TRACK_CHANNEL_PATTERN)
+                self._last_connected_at = datetime.now(timezone.utc)
+                self._last_error = None
                 while not self._stop_event.is_set():
                     msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
                     if msg is None:
@@ -86,10 +103,12 @@ class TrackingHub:
                         channel = msg.get("channel")
                         data = msg.get("data")
                         if isinstance(channel, str) and isinstance(data, str):
+                            self._last_message_at = datetime.now(timezone.utc)
                             self._fan_out(channel, data)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                self._last_error = str(exc)
                 logger.warning("TrackingHub Redis pubsub error (reconnecting): %s", exc)
                 await asyncio.sleep(0.5)
             finally:

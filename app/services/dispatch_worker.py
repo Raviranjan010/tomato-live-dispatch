@@ -5,14 +5,16 @@ import logging
 import time
 import uuid
 
+import redis.asyncio as aioredis
 from sqlalchemy import func, select, update
 
 from app.config import get_settings
 from app.database import get_session_factory
 from app.models import DispatchOffer, OfferStatus, Order, OrderStatus, Restaurant, Rider
-from app.redis_client import get_redis
+from app.redis_client import close_blocking_redis, get_blocking_redis, get_redis
 from app.services.geo import haversine_km
 from app.services.state_machine import (
+    DISPATCH_INFLIGHT_ZSET,
     DISPATCH_QUEUE_KEY,
     DISPATCH_QUEUED_SET,
     DISPATCH_RETRY_ZSET,
@@ -34,28 +36,61 @@ class DispatchManager:
         self._reaper_task: asyncio.Task | None = None
         self._retry_task: asyncio.Task | None = None
 
-    async def _sanitize_queue_on_start(self) -> None:
-        """Deduplicate any bloated backlog in Redis dispatch queue on process boot."""
+        self._started_at: datetime | None = None
+        self._worker_last_tick_at: datetime | None = None
+        self._reaper_last_tick_at: datetime | None = None
+        self._retry_last_tick_at: datetime | None = None
+        self._jobs_processed: int = 0
+        self._offers_created: int = 0
+        self._offers_expired: int = 0
+        self._retries_flushed: int = 0
+        self._worker_errors: int = 0
+        self._last_error: str | None = None
+
+    def health_snapshot(self) -> dict:
+        """Return health status and runtime counters for dispatch, reaper, and retry tasks."""
+        return {
+            "started_at": self._started_at.isoformat() if self._started_at else None,
+            "dispatch_worker_running": any(not t.done() for t in self._worker_tasks),
+            "reaper_running": self._reaper_task is not None and not self._reaper_task.done(),
+            "retry_flusher_running": self._retry_task is not None and not self._retry_task.done(),
+            "inflight_tasks": len(self._inflight_tasks),
+            "worker_last_tick_at": self._worker_last_tick_at.isoformat() if self._worker_last_tick_at else None,
+            "reaper_last_tick_at": self._reaper_last_tick_at.isoformat() if self._reaper_last_tick_at else None,
+            "retry_last_tick_at": self._retry_last_tick_at.isoformat() if self._retry_last_tick_at else None,
+            "jobs_processed": self._jobs_processed,
+            "offers_created": self._offers_created,
+            "offers_expired": self._offers_expired,
+            "retries_flushed": self._retries_flushed,
+            "worker_errors": self._worker_errors,
+            "last_error": self._last_error,
+        }
+
+    async def _recover_pending_work_on_start(self) -> None:
+        """Non-destructively sync queued set and recover any interrupted in-flight jobs on boot."""
         try:
             redis = get_redis()
-            sample = await redis.lrange(DISPATCH_QUEUE_KEY, 0, 500)
-            unique_valid: list[str] = []
-            seen: set[str] = set()
-            for raw_id in sample:
-                try:
-                    canonical = str(uuid.UUID(str(raw_id)))
-                except ValueError:
-                    continue
-                if canonical not in seen:
-                    seen.add(canonical)
-                    unique_valid.append(canonical)
-            pipe = redis.pipeline()
-            pipe.delete(DISPATCH_QUEUE_KEY, DISPATCH_QUEUED_SET, DISPATCH_RETRY_ZSET)
-            await pipe.execute()
-            if unique_valid:
-                await enqueue_dispatch_orders(redis, unique_valid, prioritize=False)
+            # 1. Re-enqueue any interrupted jobs left in dispatch:inflight by a previous crashed worker
+            inflight_ids = await redis.zrange(DISPATCH_INFLIGHT_ZSET, 0, -1)
+            if inflight_ids:
+                await redis.zrem(DISPATCH_INFLIGHT_ZSET, *inflight_ids)
+                await enqueue_dispatch_orders(redis, inflight_ids, prioritize=True)
+                logger.info("Recovered %d interrupted inflight dispatch jobs on startup", len(inflight_ids))
+
+            # 2. Ensure DISPATCH_QUEUED_SET reflects existing items without deleting queue or retries
+            existing_queue = await redis.lrange(DISPATCH_QUEUE_KEY, 0, -1)
+            if existing_queue:
+                valid_ids = []
+                for raw_id in existing_queue:
+                    try:
+                        valid_ids.append(str(uuid.UUID(str(raw_id))))
+                    except ValueError:
+                        continue
+                if valid_ids:
+                    await redis.sadd(DISPATCH_QUEUED_SET, *valid_ids)
         except Exception as exc:
-            logger.warning("Queue sanitize on startup skipped: %s", exc)
+            self._last_error = str(exc)
+            logger.warning("Startup pending dispatch recovery skipped: %s", exc)
 
     async def start(self) -> None:
         """Start background worker dispatcher, retry flusher, and reaper asyncio tasks."""
@@ -63,7 +98,8 @@ class DispatchManager:
         self._stop_event.clear()
         self._retry_wakeup.clear()
         self._next_retry_delay_s = 60.0
-        await self._sanitize_queue_on_start()
+        self._started_at = datetime.now(timezone.utc)
+        await self._recover_pending_work_on_start()
         worker_count = max(1, settings.DISPATCH_WORKERS)
         self._worker_tasks = [
             asyncio.create_task(self._worker_loop(worker_count), name="dispatch-worker")
@@ -84,6 +120,7 @@ class DispatchManager:
         for task in tasks:
             if not task.done():
                 task.cancel()
+        await close_blocking_redis()
         for task in tasks:
             if not task.done():
                 try:
@@ -95,39 +132,71 @@ class DispatchManager:
         logger.info("DispatchManager stopped cleanly")
 
     async def _run_dispatch_task(self, raw_order_id: str, sem: asyncio.Semaphore) -> None:
+        redis = get_redis()
+        completed = False
         try:
             await self.dispatch_order(raw_order_id)
+            completed = True
+            self._jobs_processed += 1
         except asyncio.CancelledError:
+            try:
+                await enqueue_dispatch_orders(redis, [raw_order_id], prioritize=True)
+            except Exception:
+                pass
             raise
         except Exception as exc:
+            self._worker_errors += 1
+            self._last_error = str(exc)
             logger.exception("Error dispatching order %s: %s", raw_order_id, exc)
         finally:
+            try:
+                await redis.zrem(DISPATCH_INFLIGHT_ZSET, raw_order_id)
+                if not completed and not self._stop_event.is_set():
+                    await enqueue_dispatch_orders(redis, [raw_order_id], prioritize=False)
+            except Exception:
+                pass
             sem.release()
 
     async def _worker_loop(self, worker_count: int = 4) -> None:
-        """Consume order IDs with a single long-poll BLPOP and fan out up to worker_count tasks."""
-        redis = get_redis()
+        """Consume order IDs on a dedicated blocking Redis connection and fan out up to worker_count tasks."""
         sem = asyncio.Semaphore(worker_count)
+        backoff_s = 0.5
         while not self._stop_event.is_set():
             await sem.acquire()
             if self._stop_event.is_set():
                 sem.release()
                 break
             try:
-                item = await redis.blpop(DISPATCH_QUEUE_KEY, timeout=30)
+                blocking_redis = get_blocking_redis()
+                item = await blocking_redis.blpop(DISPATCH_QUEUE_KEY, timeout=5)
+                self._worker_last_tick_at = datetime.now(timezone.utc)
+                backoff_s = 0.5
                 if item is None:
                     sem.release()
                     continue
                 _, raw_order_id = item
-                await redis.srem(DISPATCH_QUEUED_SET, raw_order_id)
+                regular_redis = get_redis()
+                pipe = regular_redis.pipeline()
+                pipe.zadd(DISPATCH_INFLIGHT_ZSET, {raw_order_id: time.time() + 20.0})
+                pipe.srem(DISPATCH_QUEUED_SET, raw_order_id)
+                await pipe.execute()
                 task = asyncio.create_task(self._run_dispatch_task(raw_order_id, sem))
                 self._inflight_tasks.add(task)
                 task.add_done_callback(self._inflight_tasks.discard)
             except asyncio.CancelledError:
                 sem.release()
                 raise
+            except (aioredis.TimeoutError, aioredis.ConnectionError, OSError) as exc:
+                sem.release()
+                self._worker_errors += 1
+                self._last_error = str(exc)
+                logger.warning("Dispatch worker Redis BLPOP reconnect (%s); retrying in %.1fs", exc, backoff_s)
+                await asyncio.sleep(backoff_s)
+                backoff_s = min(5.0, backoff_s * 1.5)
             except Exception as exc:
                 sem.release()
+                self._worker_errors += 1
+                self._last_error = str(exc)
                 logger.exception("Error in dispatch worker loop: %s", exc)
                 await asyncio.sleep(1.0)
 
@@ -136,11 +205,14 @@ class DispatchManager:
         while not self._stop_event.is_set():
             try:
                 wait_timeout = await self._flush_due_retries()
+                self._retry_last_tick_at = datetime.now(timezone.utc)
                 self._next_retry_delay_s = wait_timeout
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.exception("Error in dispatch retry loop: %s", exc)
+                self._worker_errors += 1
+                self._last_error = str(exc)
+                logger.warning("Error in dispatch retry loop: %s", exc)
                 wait_timeout = 5.0
 
             self._retry_wakeup.clear()
@@ -192,10 +264,13 @@ class DispatchManager:
         while not self._stop_event.is_set():
             try:
                 await self.reap_expired_offers()
+                self._reaper_last_tick_at = datetime.now(timezone.utc)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.exception("Error in offer reaper loop: %s", exc)
+                self._worker_errors += 1
+                self._last_error = str(exc)
+                logger.warning("Error in offer reaper loop: %s", exc)
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
             except asyncio.TimeoutError:
@@ -208,7 +283,8 @@ class DispatchManager:
         due_ids = await redis.zrangebyscore(DISPATCH_RETRY_ZSET, min=0, max=now_ts, start=0, num=200)
         if due_ids:
             await redis.zrem(DISPATCH_RETRY_ZSET, *due_ids)
-            await enqueue_dispatch_orders(redis, due_ids, prioritize=False)
+            flushed = await enqueue_dispatch_orders(redis, due_ids, prioritize=False)
+            self._retries_flushed += flushed
         next_entry = await redis.zrange(DISPATCH_RETRY_ZSET, 0, 0, withscores=True)
         if not next_entry:
             return 60.0
@@ -476,6 +552,7 @@ class DispatchManager:
             )
             db.add(offer)
             await db.commit()
+            self._offers_created += 1
             return True
 
     async def reap_expired_offers(self) -> int:
@@ -512,9 +589,9 @@ class DispatchManager:
                 )
                 requeue_order_ids = {str(oid) for oid in ready_orders_res.scalars().all()}
 
-            # Lost queue job recovery: only scan recent READY orders (< 30m) without an active PENDING offer
+            # Lost queue job recovery: scan recent READY orders (< 120m) without an active PENDING offer
             lost_cutoff = now - timedelta(seconds=4)
-            stale_cutoff = now - timedelta(minutes=30)
+            stale_cutoff = now - timedelta(minutes=120)
             active_pending_subq = (
                 select(DispatchOffer.order_id)
                 .where(
@@ -551,19 +628,32 @@ class DispatchManager:
 
             await db.commit()
 
+        expired_inflight: list[str] = []
+        try:
+            expired_inflight = await redis.zrangebyscore(
+                DISPATCH_INFLIGHT_ZSET, min=0, max=time.time(), start=0, num=200
+            )
+            if expired_inflight:
+                await redis.zrem(DISPATCH_INFLIGHT_ZSET, *expired_inflight)
+                requeue_order_ids.update(expired_inflight)
+        except Exception:
+            pass
+
         candidates_to_check = [oid for oid in orphan_order_ids if oid not in requeue_order_ids]
         if candidates_to_check:
             check_pipe = redis.pipeline()
             for oid in candidates_to_check:
                 check_pipe.zscore(DISPATCH_RETRY_ZSET, oid)
                 check_pipe.sismember(DISPATCH_QUEUED_SET, oid)
+                check_pipe.zscore(DISPATCH_INFLIGHT_ZSET, oid)
             check_results = await check_pipe.execute()
 
             need_guard: list[str] = []
             for idx, oid in enumerate(candidates_to_check):
-                in_retry = check_results[idx * 2]
-                in_queue = check_results[idx * 2 + 1]
-                if in_retry is None and not in_queue:
+                in_retry = check_results[idx * 3]
+                in_queue = check_results[idx * 3 + 1]
+                in_inflight = check_results[idx * 3 + 2]
+                if in_retry is None and not in_queue and in_inflight is None:
                     need_guard.append(oid)
 
             if need_guard:
@@ -578,4 +668,5 @@ class DispatchManager:
         if requeue_order_ids:
             await enqueue_dispatch_orders(redis, requeue_order_ids, prioritize=False)
 
+        self._offers_expired += expired_count
         return expired_count

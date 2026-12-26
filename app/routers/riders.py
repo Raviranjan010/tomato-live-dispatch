@@ -74,8 +74,11 @@ async def update_rider_location(
     await db.commit()
 
     redis = get_redis()
-    await redis.geoadd("riders:geo", [body.lng, body.lat, str(rider_id)])
-    await redis.set(f"rider:alive:{rider_id}", "1", ex=settings.RIDER_OFFLINE_SECONDS)
+    try:
+        await redis.geoadd("riders:geo", [body.lng, body.lat, str(rider_id)])
+        await redis.set(f"rider:alive:{rider_id}", "1", ex=settings.RIDER_OFFLINE_SECONDS)
+    except Exception as exc:
+        raise AppException(503, "REDIS_UNAVAILABLE", "Location store temporarily unavailable") from exc
 
     for order in active_orders:
         await publish_order_tracking_event(
@@ -241,21 +244,30 @@ async def reject_dispatch_offer(
     _assert_rider_access(rider_id, actor)
     now = datetime.now(timezone.utc)
 
+    # Canonical lock order: Order -> DispatchOffer
+    meta_res = await db.execute(
+        select(DispatchOffer.order_id, DispatchOffer.rider_id).where(DispatchOffer.id == offer_id)
+    )
+    meta = meta_res.first()
+    if meta is None:
+        raise AppException(404, "OFFER_NOT_FOUND", f"Dispatch offer {offer_id} not found")
+    if meta.rider_id != rider_id:
+        raise AppException(403, "FORBIDDEN", "Offer does not belong to this rider")
+
+    order_res = await db.execute(select(Order).where(Order.id == meta.order_id).with_for_update())
+    order = order_res.scalar_one_or_none()
+
     offer_res = await db.execute(
         select(DispatchOffer).where(DispatchOffer.id == offer_id).with_for_update()
     )
     offer = offer_res.scalar_one_or_none()
     if offer is None:
         raise AppException(404, "OFFER_NOT_FOUND", f"Dispatch offer {offer_id} not found")
-    if offer.rider_id != rider_id:
-        raise AppException(403, "FORBIDDEN", "Offer does not belong to this rider")
     if offer.status != OfferStatus.PENDING:
         raise AppException(409, "OFFER_NOT_PENDING", f"Offer is already {offer.status.value}")
 
     offer.status = OfferStatus.EXPIRED if offer.expires_at <= now else OfferStatus.REJECTED
 
-    order_res = await db.execute(select(Order).where(Order.id == offer.order_id))
-    order = order_res.scalar_one_or_none()
     should_requeue = (
         order is not None
         and order.status == OrderStatus.READY
@@ -265,7 +277,10 @@ async def reject_dispatch_offer(
     await db.commit()
 
     if should_requeue:
-        redis = get_redis()
-        await enqueue_dispatch_orders(redis, [str(offer.order_id)], prioritize=True)
+        try:
+            redis = get_redis()
+            await enqueue_dispatch_orders(redis, [str(offer.order_id)], prioritize=True)
+        except Exception:
+            pass
 
     return {"offer_id": str(offer.id), "status": offer.status.value, "requeued": should_requeue}

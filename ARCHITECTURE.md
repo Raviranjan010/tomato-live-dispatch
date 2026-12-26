@@ -24,9 +24,9 @@
 |   /api/support/ask|delays Gemini tool-calling (per-tool ownership checks)     |
 |                                                                               |
 |  FastAPI Lifespan Tasks:                                                      |
-|   DispatchManager: 4 workers (BLPOP dispatch:queue) + adaptive retry flusher  |
-|                    + 2s reaper (SKIP LOCKED expiry & lost-job recovery)       |
-|   TrackingHub:     1 shared Redis PSUBSCRIBE order:track:* -> asyncio.Queues  |
+|   DispatchManager: 4 workers (dedicated BLPOP socket) + adaptive retry flusher |
+|                    + 2s reaper (SKIP LOCKED expiry, inflight & orphan sweep)  |
+|   TrackingHub:     1 dedicated Redis PSUBSCRIBE order:track:* -> asyncio.Queues|
 +---------------------+-----------------------------------+---------------------+
                       |                                   |
                       v                                   v
@@ -34,10 +34,10 @@
       |          PostgreSQL           |   |             Redis             |
       | - users, riders, restaurants  |   | - riders:geo (GEOADD/SEARCH)  |
       | - orders (idempotency_key)    |   | - rider:alive:{id} (60s TTL)  |
-      | - dispatch_offers             |   | - dispatch:queue / :retry     |
-      |   * partial unique ACCEPTED   |   | - dispatch:surge:{zone}       |
-      | - riders CHECK active<=cap    |   | - order:track:* (Pub/Sub)     |
-      | - webhook_events, order_events|   | - ratelimit:* (ZSET)          |
+      | - dispatch_offers             |   | - dispatch:queue / :queued    |
+      |   * partial unique ACCEPTED   |   |   :retry / :inflight          |
+      | - riders CHECK active<=cap    |   | - dispatch:surge:{zone}       |
+      | - webhook_events, order_events|   | - order:track:* / ratelimit:* |
       +-------------------------------+   +-------------------------------+
 ```
 
@@ -71,11 +71,21 @@ Seven PostgreSQL tables enforce relational and concurrency invariants at the sto
 
 ---
 
-## 4. Walkthrough Questions
+## 4. Queue Recovery, Failure Handling & Known Limitations
+
+- **Separated Redis Connection Pools:** `app/redis_client.py` isolates fast non-blocking commands (`socket_timeout=5s`), `BLPOP` blocking pops (`socket_timeout=25s > BLPOP 5s`, torn down explicitly on shutdown via `close_blocking_redis()`), and `TrackingHub` `PSUBSCRIBE` (`socket_timeout=None`), preventing blocking pops or idle NAT drops from starving command sockets.
+- **Non-Destructive Startup & Crash Recovery:** `_recover_pending_work_on_start()` preserves `dispatch:queue` and delayed `dispatch:retry` entries across restarts, recovers interrupted leases from `dispatch:inflight`, and syncs `DISPATCH_QUEUED_SET`. Active `READY` transitions tolerate transient Redis outages cleanly because PostgreSQL commits first and `reap_expired_offers()` re-enqueues unassigned recent `READY` orders (`<= 120m`) once Redis reconnects.
+- **Known Limitations & Hosting Notes:**
+  - `POST /api/riders/:id/location` writes PostgreSQL synchronously per ping alongside Redis; batching DB persistence every 5–10s via a Redis dirty set is the planned next optimization for 10k+ riders.
+  - Render's free web plan runs 1 instance with 15-minute idle sleep (requiring an external `/health` monitor to avoid cold starts) and Render's free PostgreSQL tier has a 30-day expiration window from provisioning.
+
+---
+
+## 5. Walkthrough Questions
 
 ### How Double Assignment Is Prevented
-1. **Strict Dispatch Invariant:** Before creating a `PENDING` offer, the worker locks the `orders` row (`FOR UPDATE SKIP LOCKED`), selects eligible alive riders, locks the candidate `riders` row (`FOR UPDATE SKIP LOCKED`), and verifies `rider.active_orders + live_pending_offers < rider.capacity`. If no rider has room, the order is re-queued to `dispatch:retry` rather than over-allocating.
-2. **Canonical Transaction Lock Order on Accept:** `POST /api/riders/:id/offers/:offerId/accept` resolves `order_id` without locking, then acquires row locks in the exact same hierarchy as cancellation and delivery (`orders -> dispatch_offers -> riders` via `FOR UPDATE`). This prevents AB-BA deadlocks when riders and restaurants race to accept and cancel concurrently.
+1. **Strict Dispatch Invariant:** Before creating a `PENDING` offer, the worker locks the `orders` row (`FOR UPDATE SKIP LOCKED`), selects eligible alive riders, locks the candidate `riders` row (`FOR UPDATE SKIP LOCKED`), and verifies `rider.active_orders + live_pending_offers < rider.capacity`. If no rider has room, the order is scheduled into `dispatch:retry` rather than over-allocating.
+2. **Canonical Transaction Lock Order Everywhere:** `POST /api/riders/:id/offers/:offerId/accept`, `POST /api/riders/:id/offers/:offerId/reject`, cancellation, and delivery all resolve IDs first and lock PostgreSQL rows in the exact canonical hierarchy `Order -> DispatchOffer -> Rider` (`FOR UPDATE`). This guarantees zero AB-BA deadlocks when riders and restaurants act concurrently.
 3. **Database-Level Guarantees:** `dispatch_offers` enforces a partial unique index `uq_dispatch_offers_order_accepted` on `(order_id) WHERE status = 'ACCEPTED'`, and `riders` enforces `CHECK (active_orders >= 0 AND active_orders <= capacity)`. Even if application logic were bypassed, PostgreSQL rejects double assignment and over-capacity writes.
 
 ### What Happens When a Rider Accepts After Timeout
@@ -89,7 +99,7 @@ Seven PostgreSQL tables enforce relational and concurrency invariants at the sto
 
 ---
 
-## 5. SSE & Proxy Connection Efficiency
+## 6. SSE & Proxy Connection Efficiency
 
 - **Zero DB Connections Held by SSE:** `track_order_sse` loads the initial order, rider, and restaurant snapshot, explicitly closes the SQLAlchemy session (`await db.close()`), and only then enters the streaming generator.
 - **Single Shared Redis Subscriber:** `TrackingHub` holds one `PSUBSCRIBE order:track:*` connection per worker process and fans messages out to per-client `asyncio.Queue`s. Opening 60+ simultaneous SSE streams consumes zero extra PostgreSQL or Redis connections.

@@ -124,11 +124,17 @@ async def payment_webhook(
         if event_type == "payment.succeeded":
             raw_amount = data_obj.get("amount") if "amount" in data_obj else payload.get("amount")
             if raw_amount is not None:
+                if isinstance(raw_amount, bool):
+                    await db.rollback()
+                    raise AppException(400, "INVALID_AMOUNT", "Invalid payment amount")
                 try:
                     paid_amount = Decimal(str(raw_amount))
                 except InvalidOperation as exc:
                     await db.rollback()
                     raise AppException(400, "INVALID_AMOUNT", "Invalid payment amount") from exc
+                if not paid_amount.is_finite() or paid_amount <= 0:
+                    await db.rollback()
+                    raise AppException(400, "INVALID_AMOUNT", "Payment amount must be positive and finite")
                 expected_total = order.total
                 if paid_amount < expected_total:
                     await db.rollback()

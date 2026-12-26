@@ -54,7 +54,12 @@ def decode_access_token(token: str) -> dict:
     """Decode and validate an HS256 JWT token."""
     settings = get_settings()
     try:
-        return jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
+        return jwt.decode(
+            token,
+            settings.JWT_SECRET,
+            algorithms=[settings.JWT_ALGORITHM],
+            options={"require": ["sub", "role", "exp"]},
+        )
     except jwt.ExpiredSignatureError as exc:
         raise AppException(401, "TOKEN_EXPIRED", "Authentication token has expired") from exc
     except jwt.PyJWTError as exc:
@@ -128,7 +133,12 @@ def extract_actor_key_from_header(auth_header: str | None) -> str | None:
         return None
     settings = get_settings()
     try:
-        payload = jwt.decode(raw_token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
+        payload = jwt.decode(
+            raw_token,
+            settings.JWT_SECRET,
+            algorithms=[settings.JWT_ALGORITHM],
+            options={"require": ["sub", "role", "exp"]},
+        )
         sub = payload.get("sub")
         return f"actor:{sub}" if sub else None
     except jwt.PyJWTError:
