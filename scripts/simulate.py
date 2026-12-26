@@ -42,6 +42,10 @@ async def timed_request(
     latencies_ms.append((time.perf_counter() - t0) * 1000.0)
     if resp.status_code >= 500:
         stats["http_500s"] += 1
+    elif resp.status_code == 429:
+        stats["http_429s"] += 1
+    elif resp.status_code >= 400 and resp.status_code != 409:
+        stats["http_4xx_other"] += 1
     return resp
 
 
@@ -257,10 +261,12 @@ async def order_producer(
     ready_at_ts: dict[str, float],
     latencies_ms: list[float],
     stats: Counter,
-) -> float:
+) -> tuple[float, float, float]:
     customers = actors["customers"]
     restaurants = actors["restaurants"]
     interval = duration_seconds / max(total_orders, 1)
+    create_ts_box: list[float] = []
+    ready_ts_box: list[float] = []
 
     async def place_and_ready(idx: int) -> None:
         cust = customers[idx % len(customers)]
@@ -309,6 +315,7 @@ async def order_producer(
         order = resp.json()
         oid = order["id"]
         created_orders[oid] = cust["token"]
+        create_ts_box.append(time.monotonic())
         stats["orders_created"] += 1
 
         raw_wh = json.dumps(
@@ -358,7 +365,9 @@ async def order_producer(
                 json={"status": "READY"},
             )
             if ready.status_code == 200:
-                ready_at_ts[oid] = time.monotonic()
+                now_ready = time.monotonic()
+                ready_at_ts[oid] = now_ready
+                ready_ts_box.append(now_ready)
                 stats["orders_ready"] += 1
             else:
                 stats["ready_failures"] += 1
@@ -375,7 +384,9 @@ async def order_producer(
         tasks.append(asyncio.create_task(place_and_ready(i)))
     arrival_elapsed = round(time.monotonic() - schedule_start, 2)
     await asyncio.gather(*tasks)
-    return arrival_elapsed
+    create_window = round((max(create_ts_box) - schedule_start) if create_ts_box else 0.0, 2)
+    ready_window = round((max(ready_ts_box) - schedule_start) if ready_ts_box else 0.0, 2)
+    return arrival_elapsed, create_window, ready_window
 
 
 async def sse_watcher_task(
@@ -392,7 +403,8 @@ async def sse_watcher_task(
 
     oid, cust_token = random.choice(list(created_orders.items()))
     try:
-        async with httpx.AsyncClient(base_url=base_url, trust_env=False, timeout=None) as sc:
+        sse_timeout = httpx.Timeout(connect=10.0, read=25.0, write=10.0, pool=10.0)
+        async with httpx.AsyncClient(base_url=base_url, trust_env=False, timeout=sse_timeout) as sc:
             async with sc.stream("GET", f"/api/orders/{oid}/track?token={cust_token}") as stream:
                 if stream.status_code >= 500:
                     stats["http_500s"] += 1
@@ -436,6 +448,7 @@ async def run_simulation(
     ignore_pct: float,
     late_pct: float,
     drain_seconds: float,
+    overall_deadline: float,
     near_lat: float,
     near_lng: float,
 ) -> None:
@@ -445,7 +458,7 @@ async def run_simulation(
         keepalive_expiry=5.0,
     )
     async with httpx.AsyncClient(
-        base_url=base_url, timeout=30.0, limits=limits, trust_env=False
+        base_url=base_url, timeout=60.0, limits=limits, trust_env=False
     ) as client:
         health = await client.get("/health")
         assert health.status_code == 200, f"Server health check failed: {health.text}"
@@ -520,53 +533,84 @@ async def run_simulation(
         ]
 
         workload_start_ts = time.monotonic()
-        arrival_elapsed = await order_producer(
-            client,
-            actors,
-            num_orders,
-            duration_seconds,
-            webhook_secret,
-            created_orders,
-            ready_at_ts,
-            latencies_ms,
-            stats,
-        )
-        producer_done.set()
-        workload_elapsed = round(time.monotonic() - workload_start_ts, 2)
-        arrival_rate = round(num_orders / max(arrival_elapsed, 0.01), 2)
-        drain_start_ts = time.monotonic()
-        drain_deadline_box[0] = max(
-            start_ts + duration_seconds,
-            time.monotonic() + max(drain_seconds, 2.5 * offer_timeout_seconds),
-        )
+        hard_deadline_ts = start_ts + overall_deadline
+        try:
+            arrival_elapsed, create_window, ready_window = await order_producer(
+                client,
+                actors,
+                num_orders,
+                duration_seconds,
+                webhook_secret,
+                created_orders,
+                ready_at_ts,
+                latencies_ms,
+                stats,
+            )
+            producer_done.set()
+            workload_elapsed = round(time.monotonic() - workload_start_ts, 2)
+            arrival_rate = round(num_orders / max(arrival_elapsed, 0.01), 2)
+            drain_start_ts = time.monotonic()
+            drain_cap = max(
+                start_ts + duration_seconds,
+                time.monotonic() + max(drain_seconds, 2.5 * offer_timeout_seconds),
+            )
+            drain_deadline_box[0] = min(drain_cap, hard_deadline_ts - 20.0)
 
-        await asyncio.gather(*rider_tasks)
-        drain_elapsed = round(time.monotonic() - drain_start_ts, 2)
-        sse_stop.set()
-        if sse_tasks:
-            await asyncio.wait_for(asyncio.gather(*sse_tasks, return_exceptions=True), timeout=10.0)
+            remaining_for_riders = max(5.0, (hard_deadline_ts - 15.0) - time.monotonic())
+            try:
+                await asyncio.wait_for(asyncio.gather(*rider_tasks), timeout=remaining_for_riders)
+            except asyncio.TimeoutError:
+                stats["overall_deadline_hit"] = 1
+                for t in rider_tasks:
+                    t.cancel()
+                await asyncio.gather(*rider_tasks, return_exceptions=True)
+            drain_elapsed = round(time.monotonic() - drain_start_ts, 2)
+        finally:
+            sse_stop.set()
+            if sse_tasks:
+                _, pending_sse = await asyncio.wait(sse_tasks, timeout=10.0)
+                for pt in pending_sse:
+                    pt.cancel()
+                if pending_sse:
+                    await asyncio.gather(*pending_sse, return_exceptions=True)
 
-        # Audit every created order via API to verify 100% assignment & 0 double assignments
+        # Bounded concurrent API audit across all created orders
         audit_start_ts = time.monotonic()
         double_assignments = [oid for oid, riders in accepted_by_order.items() if len(riders) > 1]
 
         assigned_count = 0
         delivered_audit = 0
-        for oid, cust_token in created_orders.items():
-            res = await timed_request(
-                client,
-                "GET",
-                f"/api/orders/{oid}",
-                latencies_ms,
-                stats,
-                headers={"Authorization": f"Bearer {cust_token}"},
-            )
-            if res.status_code == 200:
-                data = res.json()
-                if data.get("assigned_rider_id"):
-                    assigned_count += 1
-                if data.get("status") == "DELIVERED":
-                    delivered_audit += 1
+        audit_sem = asyncio.Semaphore(20)
+
+        async def audit_one(oid: str, cust_token: str) -> tuple[bool, bool]:
+            async with audit_sem:
+                res = await timed_request(
+                    client,
+                    "GET",
+                    f"/api/orders/{oid}",
+                    latencies_ms,
+                    stats,
+                    headers={"Authorization": f"Bearer {cust_token}"},
+                )
+                if res.status_code == 200:
+                    data = res.json()
+                    return bool(data.get("assigned_rider_id")), data.get("status") == "DELIVERED"
+                return False, False
+
+        audit_results = await asyncio.gather(
+            *(audit_one(oid, tok) for oid, tok in created_orders.items())
+        )
+        for is_assg, is_deliv in audit_results:
+            if is_assg:
+                assigned_count += 1
+            if is_deliv:
+                delivered_audit += 1
+
+        post_health = await client.get("/health")
+        post_sse_clients = None
+        if post_health.status_code == 200:
+            th = (post_health.json().get("workers") or {}).get("tracking_hub") or {}
+            post_sse_clients = th.get("total_clients")
 
         audit_elapsed = round(time.monotonic() - audit_start_ts, 2)
         ready_to_assigned_s = sorted(
@@ -576,30 +620,31 @@ async def run_simulation(
         )
         latencies_ms.sort()
         elapsed = round(time.monotonic() - start_ts, 2)
-        throughput = round(num_orders / max(workload_elapsed, 0.01), 2)
+        throughput = round(stats["orders_ready"] / max(workload_elapsed, 0.01), 2)
+        remaining_unassigned = num_orders - assigned_count
 
         print("\n=== Tomato Live Simulation Summary ===")
-        print(
-            f"Timing windows            : total={elapsed}s (arrival={arrival_elapsed}s @ {arrival_rate}/s, "
-            f"workload={workload_elapsed}s, drain={drain_elapsed}s, audit={audit_elapsed}s)"
-        )
-        print(f"Throughput (workload)     : {throughput} orders/s")
+        print(f"Geo isolation cell        : ({near_lat}, {near_lng}), foreign_offers_skipped={stats['foreign_offers_skipped']}")
+        print(f"Scheduled arrival window  : {duration_seconds}s @ {round(num_orders / max(duration_seconds, 0.01), 2)}/s")
+        print(f"Actual arrival elapsed    : {arrival_elapsed}s @ {arrival_rate}/s")
+        print(f"Order creation window     : {create_window}s ({stats['orders_created']}/{num_orders} created)")
+        print(f"Order READY window        : {ready_window}s ({stats['orders_ready']}/{num_orders} READY)")
+        print(f"Drain / Audit / Total     : drain={drain_elapsed}s, audit={audit_elapsed}s, total={elapsed}s (deadline={overall_deadline}s)")
+        print(f"Throughput (READY)        : {throughput} orders/s")
         print(f"Riders spawned            : {num_riders} (normal={normal_count}, ignore={ignore_count}, late={late_count})")
         print(f"Location pings sent       : {stats['location_pings']} (interval={ping_interval_seconds}s)")
-        print(f"Orders created            : {stats['orders_created']}/{num_orders}")
-        print(f"Orders marked READY       : {stats['orders_ready']}/{num_orders}")
-        print(f"Offers accepted           : {stats['offers_accepted']}")
-        print(f"Offers ignored (mode)     : {stats['offers_ignored']}")
-        print(f"Offers held late          : {stats['offers_held_late']}")
-        print(f"Late accepts rejected 409 : {stats['late_accept_rejected_409']}")
-        print(f"Late accepts unexpected200: {stats['late_accept_unexpected_200']}")
+        print(f"Assignment & delivery     : assigned={assigned_count}/{num_orders}, delivered={delivered_audit}/{num_orders}, remaining_unassigned={remaining_unassigned}")
+        print(f"Offers accepted / ignored : accepted={stats['offers_accepted']}, ignored={stats['offers_ignored']}")
+        print(f"Expired offer attempts    : held={stats['offers_held_late']}, rejected_409={stats['late_accept_rejected_409']}, unexpected_200={stats['late_accept_unexpected_200']}")
         print(f"409 race conflicts        : {stats['accept_conflicts_409']}")
-        print(f"Orders picked up          : {stats['picked_up']}")
-        print(f"Orders delivered (loop)   : {stats['delivered']} (API audit: {delivered_audit})")
-        print(f"Assigned (API audit)      : {assigned_count}/{num_orders}")
         print(f"Double assignments        : {len(double_assignments)}")
         print(f"Over-capacity violations  : {stats['over_capacity_violations']}")
-        print(f"HTTP 500s                 : {stats['http_500s']}")
+        print(
+            f"HTTP errors               : 500s={stats['http_500s']}, 429s={stats['http_429s']}, "
+            f"4xx_other={stats['http_4xx_other']}, create_fail={stats['order_create_failures']}, "
+            f"wh_fail={stats['webhook_failures']}, acc_fail={stats['accept_failures']}, "
+            f"ready_fail={stats['ready_failures']}, transport={stats['transport_errors']}"
+        )
         print(
             f"READY->assigned (s)       : p50={_percentile(ready_to_assigned_s, 50)}, "
             f"p95={_percentile(ready_to_assigned_s, 95)}, max={_percentile(ready_to_assigned_s, 100)}"
@@ -610,9 +655,9 @@ async def run_simulation(
         )
         if sse_streams > 0:
             print(
-                f"SSE streams opened        : {stats['sse_streams_opened']}/{sse_streams} "
-                f"(frames={stats['sse_frames_received']}, status_ev={stats['sse_status_events']}, "
-                f"loc_ev={stats['sse_location_events']})"
+                f"SSE delivery & cleanup    : opened={stats['sse_streams_opened']}/{sse_streams}, "
+                f"frames={stats['sse_frames_received']} (status={stats['sse_status_events']}, loc={stats['sse_location_events']}), "
+                f"errors={stats['sse_errors']}, post_cleanup_clients={post_sse_clients}"
             )
 
         assert stats["orders_created"] == num_orders, f"Only created {stats['orders_created']}/{num_orders}"
@@ -639,6 +684,7 @@ def main() -> None:
     parser.add_argument("--orders", type=int, default=300, help="Number of orders to dispatch (200-300)")
     parser.add_argument("--duration", type=float, default=120.0, help="Target simulation window in seconds")
     parser.add_argument("--drain-seconds", type=float, default=90.0, help="Minimum post-producer drain window in seconds")
+    parser.add_argument("--overall-deadline", type=float, default=660.0, help="Hard upper bound for total simulation runtime in seconds")
     parser.add_argument("--ignore-pct", type=float, default=0.10, help="Fraction of riders that ignore offers (0.0-1.0)")
     parser.add_argument("--late-pct", type=float, default=0.10, help="Fraction of riders that accept offers late (0.0-1.0)")
     parser.add_argument(
@@ -690,6 +736,7 @@ def main() -> None:
             ignore_pct=args.ignore_pct,
             late_pct=args.late_pct,
             drain_seconds=args.drain_seconds,
+            overall_deadline=args.overall_deadline,
             near_lat=args.near_lat,
             near_lng=args.near_lng,
         )

@@ -1404,6 +1404,7 @@ async def test_startup_recovery_redis_outage_resilience_offline_rider_and_worker
 
     # 3. Non-destructive startup recovery: stop active worker, seed Redis state, and recover cleanly
     await client._transport.app.state.dispatch_manager.stop()  # type: ignore[attr-defined]
+    await asyncio.sleep(0.05)
     fake_queued = str(uuid.uuid4())
     fake_retry = str(uuid.uuid4())
     fake_inflight = str(uuid.uuid4())
@@ -1535,3 +1536,121 @@ async def test_surge_radius_expansion_beyond_5km_and_retry_escalation(
 
     m2 = (await client.get("/api/dispatch/metrics", headers={"Authorization": f"Bearer {actors['customers'][0]['token']}"})).json()
     assert m2["escalated_unassigned"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_redis_pool_cap_full_flush_recovery_48h_sweep_and_route_incompatibility(
+    client: AsyncClient,
+) -> None:
+    """Verify <=50 Redis connections, recovery after complete flushdb, 48h escalation sweep, and route compatibility."""
+    from app.redis_client import get_redis_pool_limits
+    from app.services.dispatch_worker import DispatchManager
+
+    # 1. Connection budget strictly respects Render Valkey 50-connection hard limit
+    limits = get_redis_pool_limits()
+    assert limits["total_max"] <= 50, f"Combined Redis pools exceed 50 connections: {limits}"
+
+    # 2. Route batching checks TRUE drop compatibility (<=2.5 km), not merely capacity/proximity
+    actors = await seed_actors(client, riders=2, capacity=2)
+    rest = actors["restaurants"][0]
+    r_busy, r_idle = actors["riders"][0], actors["riders"][1]
+
+    # Put r_busy right at restaurant (0 km), r_idle slightly farther (~0.9 km)
+    await client.post(
+        f"/api/riders/{r_busy['id']}/location",
+        headers={"Authorization": f"Bearer {r_busy['token']}"},
+        json={"lat": rest["lat"], "lng": rest["lng"]},
+    )
+    await client.post(
+        f"/api/riders/{r_idle['id']}/location",
+        headers={"Authorization": f"Bearer {r_idle['token']}"},
+        json={"lat": round(rest["lat"] + 0.008, 6), "lng": rest["lng"]},
+    )
+
+    # Order A drops North; r_busy accepts it (active_orders=1) and stays close to restaurant
+    order_a = await create_paid_ready_order(client, actors, f"incompatA-{uuid.uuid4().hex}")
+    off_a = None
+    for _ in range(20):
+        p = await client.get(f"/api/riders/{r_busy['id']}/offers", headers={"Authorization": f"Bearer {r_busy['token']}"})
+        if p.json()["offers"]:
+            off_a = p.json()["offers"][0]
+            break
+        await asyncio.sleep(0.1)
+    assert off_a is not None
+    await client.post(
+        f"/api/riders/{r_busy['id']}/offers/{off_a['offer_id']}/accept",
+        headers={"Authorization": f"Bearer {r_busy['token']}"},
+    )
+    await client.post(
+        f"/api/riders/{r_busy['id']}/location",
+        headers={"Authorization": f"Bearer {r_busy['token']}"},
+        json={"lat": rest["lat"], "lng": rest["lng"]},
+    )
+
+    # Order B is at SAME restaurant, but drops ~5.5 km South (>2.5 km from Order A's North drop) -> must NOT batch onto r_busy
+    cust = actors["customers"][0]
+    o_b = (
+        await client.post(
+            "/api/orders",
+            headers={"Authorization": f"Bearer {cust['token']}", "Idempotency-Key": uuid.uuid4().hex},
+            json={
+                "restaurant_id": rest["id"],
+                "total": 310.0,
+                "delivery_lat": round(rest["lat"] - 0.045, 6),
+                "delivery_lng": rest["lng"],
+            },
+        )
+    ).json()
+    wh_b = json.dumps({"id": f"evt_b_{uuid.uuid4().hex}", "type": "payment.succeeded", "data": {"order_id": o_b["id"], "amount": 310.0}}).encode()
+    await client.post("/api/payments/webhook", content=wh_b, headers={"X-Signature": sign_webhook_payload(wh_b), "Content-Type": "application/json"})
+    await client.post(f"/api/orders/{o_b['id']}/status", headers={"Authorization": f"Bearer {rest['token']}"}, json={"status": "ACCEPTED"})
+    await client.post(f"/api/orders/{o_b['id']}/status", headers={"Authorization": f"Bearer {rest['token']}"}, json={"status": "READY"})
+
+    got_idle_not_busy = False
+    for _ in range(25):
+        p_idle = await client.get(f"/api/riders/{r_idle['id']}/offers", headers={"Authorization": f"Bearer {r_idle['token']}"})
+        if any(it["order_id"] == o_b["id"] for it in p_idle.json()["offers"]):
+            got_idle_not_busy = True
+            break
+        await asyncio.sleep(0.1)
+    assert got_idle_not_busy, "Incompatible drop-off (>2.5 km) should go to idle rider rather than batching on closer busy rider"
+
+    # 3. Complete Redis data loss (flushdb) + 25h old READY order (<48h recovery window) + intact active_orders
+    order_c = await create_paid_ready_order(client, actors, f"flushC-{uuid.uuid4().hex}")
+    factory = get_session_factory()
+    async with factory() as db:
+        ord_c = (await db.execute(select(Order).where(Order.id == uuid.UUID(order_c["id"])))).scalar_one()
+        ord_c.updated_at = datetime.now(timezone.utc) - timedelta(hours=25)
+        ord_c.ready_at = ord_c.updated_at
+        await db.execute(
+            DispatchOffer.__table__.delete().where(DispatchOffer.order_id == uuid.UUID(order_c["id"]))
+        )
+        await db.commit()
+
+    # Simulate total Valkey flush/eviction
+    redis = get_redis()
+    await redis.flushdb()
+    assert await redis.zcard("riders:geo") == 0
+
+    # Run reaper + recovery sweep (triggers 48h window on fresh last_escalation_sweep_mono=0)
+    mgr: DispatchManager = client._transport.app.state.dispatch_manager  # type: ignore[attr-defined]
+    mgr._last_escalation_sweep_mono = 0.0
+    await mgr.reap_expired_offers()
+
+    # Wait for rehydrated rider GEO + re-queued 25h-old READY order to produce a new offer
+    recovered_offer = False
+    for _ in range(25):
+        for r in (r_busy, r_idle):
+            po = await client.get(f"/api/riders/{r['id']}/offers", headers={"Authorization": f"Bearer {r['token']}"})
+            if any(it["order_id"] == order_c["id"] for it in po.json()["offers"]):
+                recovered_offer = True
+                break
+        if recovered_offer:
+            break
+        await asyncio.sleep(0.15)
+    assert recovered_offer, "System failed to recover online riders and 25h-old READY order after total Redis flushdb"
+
+    # Verify r_busy's DB active_orders stayed 1 across flush & recovery
+    async with factory() as db:
+        rb = (await db.execute(select(Rider).where(Rider.id == uuid.UUID(r_busy["id"])))).scalar_one()
+        assert rb.active_orders == 1

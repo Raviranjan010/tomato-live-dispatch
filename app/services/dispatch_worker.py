@@ -94,9 +94,51 @@ class DispatchManager:
                         continue
                 if valid_ids:
                     await redis.sadd(DISPATCH_QUEUED_SET, *valid_ids)
+
+            # 3. Rebuild riders:geo & live TTLs from PostgreSQL when Redis was wiped/restarted empty
+            if await redis.zcard("riders:geo") == 0:
+                await self._rehydrate_online_riders_in_redis(redis)
         except Exception as exc:
             self._last_error = str(exc)
             logger.warning("Startup pending dispatch recovery skipped: %s", exc)
+
+    async def _rehydrate_online_riders_in_redis(self, redis) -> int:
+        """Restore active online riders (with remaining 60s TTL) from PostgreSQL into empty Redis GEO."""
+        settings = get_settings()
+        factory = get_session_factory()
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(seconds=settings.RIDER_OFFLINE_SECONDS)
+        async with factory() as db:
+            rows = (
+                await db.execute(
+                    select(Rider).where(
+                        Rider.is_online.is_(True),
+                        Rider.last_ping_at.is_not(None),
+                        Rider.last_ping_at > cutoff,
+                        Rider.lat.is_not(None),
+                        Rider.lng.is_not(None),
+                    )
+                )
+            ).scalars().all()
+        if not rows:
+            return 0
+        geo_entries: list[float | str] = []
+        ttl_items: list[tuple[str, int]] = []
+        for r in rows:
+            rem_ttl = int(settings.RIDER_OFFLINE_SECONDS - (now - r.last_ping_at).total_seconds())
+            if rem_ttl <= 1:
+                continue
+            geo_entries.extend([float(r.lng), float(r.lat), str(r.id)])
+            ttl_items.append((str(r.id), rem_ttl))
+        if not geo_entries:
+            return 0
+        await redis.geoadd("riders:geo", geo_entries)
+        pipe = redis.pipeline()
+        for rid_str, rem_ttl in ttl_items:
+            pipe.set(f"rider:alive:{rid_str}", "1", ex=rem_ttl)
+        await pipe.execute()
+        logger.info("Rehydrated %d online riders into Redis GEO after empty store", len(ttl_items))
+        return len(ttl_items)
 
     async def start(self) -> None:
         """Start background worker dispatcher, retry flusher, and reaper asyncio tasks."""
@@ -501,8 +543,13 @@ class DispatchManager:
                         continue
                     free_slots += rem_slots
                     base_dist = dist_by_id.get(cid, 0.0)
-                    # Batching priority boost: save a trip when rider already serves this route
-                    eff_dist = base_dist - 1.5 if r.id in batch_compatible_ids else base_dist
+                    # Route-aware scoring: boost compatible batches (-1.5 km), deprioritize incompatible active riders (+3.0 km)
+                    if r.id in batch_compatible_ids:
+                        eff_dist = base_dist - 1.5
+                    elif r.active_orders >= 1:
+                        eff_dist = base_dist + 3.0
+                    else:
+                        eff_dist = base_dist
                     if r.id in cooled_down_riders:
                         cooldown_scored.append((eff_dist, r.id))
                     else:
@@ -670,6 +717,12 @@ class DispatchManager:
             )
 
             await db.commit()
+
+        try:
+            if await redis.zcard("riders:geo") == 0:
+                await self._rehydrate_online_riders_in_redis(redis)
+        except Exception:
+            pass
 
         expired_inflight: list[str] = []
         try:
